@@ -5,12 +5,16 @@ Tests discovery, status checking, session lifecycle, DOM extraction, CLI, and fa
 """
 
 import base64
+import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -615,6 +619,211 @@ class TestAdapterMainCLI(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm:
                     bsk.main()
                 self.assertEqual(cm.exception.code, 0)
+
+    def test_main_install_json_and_require_extension(self):
+        installed_not_ready = {
+            "installed": True,
+            "already_installed": False,
+            "installed_now": True,
+            "method": "official_installer",
+            "platform": {"platform_key": "darwin-arm64"},
+            "install_dir": "/tmp/bin",
+            "bsk_path": "/tmp/bin/bsk",
+            "version": "bsk 0.9.0",
+            "daemon_running": False,
+            "browser_connected": False,
+            "browsers": [],
+            "ready": False,
+            "doctor_ok": False,
+            "doctor_output": "extension disconnected",
+            "extension_urls": {"chrome": bsk.BSK_CHROME_EXTENSION_URL, "edge": bsk.BSK_EDGE_EXTENSION_URL},
+            "notes": [],
+            "message": "CLI installed; connect extension.",
+        }
+        with patch("browserskill_adapter.install_browserskill", return_value=installed_not_ready):
+            with patch("sys.argv", ["browserskill_adapter.py", "install", "--json"]):
+                with self.assertRaises(SystemExit) as cm:
+                    bsk.main()
+                self.assertEqual(cm.exception.code, 0)
+
+            with patch("sys.argv", ["browserskill_adapter.py", "install", "--json", "--require-extension"]):
+                with self.assertRaises(SystemExit) as cm:
+                    bsk.main()
+                self.assertEqual(cm.exception.code, 1)
+
+    def test_main_install_check_only_missing_exits_nonzero(self):
+        missing_info = {
+            "installed": False,
+            "already_installed": False,
+            "installed_now": False,
+            "method": None,
+            "platform": {"platform_key": "windows-x64"},
+            "install_dir": "/tmp/bin",
+            "bsk_path": None,
+            "version": None,
+            "daemon_running": False,
+            "browser_connected": False,
+            "ready": False,
+            "doctor_ok": None,
+            "doctor_output": None,
+            "extension_urls": {"chrome": bsk.BSK_CHROME_EXTENSION_URL, "edge": bsk.BSK_EDGE_EXTENSION_URL},
+            "notes": [],
+            "message": "not installed",
+        }
+        with patch("browserskill_adapter.install_browserskill", return_value=missing_info):
+            with patch("sys.argv", ["browserskill_adapter.py", "install", "--check-only", "--json"]):
+                with self.assertRaises(SystemExit) as cm:
+                    bsk.main()
+                self.assertEqual(cm.exception.code, 1)
+
+
+class TestBrowserSkillInstaller(unittest.TestCase):
+
+    def test_detect_bsk_platform_windows_and_macos(self):
+        mac_arm = bsk.detect_bsk_platform(system="Darwin", machine="arm64")
+        self.assertEqual(mac_arm["platform_key"], "darwin-arm64")
+        self.assertEqual(mac_arm["triple"], "aarch64-apple-darwin")
+        self.assertEqual(mac_arm["archive_ext"], "tar.gz")
+        self.assertEqual(mac_arm["binary_name"], "bsk")
+
+        mac_x64 = bsk.detect_bsk_platform(system="Darwin", machine="x86_64")
+        self.assertEqual(mac_x64["platform_key"], "darwin-x64")
+        self.assertEqual(mac_x64["triple"], "x86_64-apple-darwin")
+
+        win_x64 = bsk.detect_bsk_platform(system="Windows", machine="AMD64", env={})
+        self.assertEqual(win_x64["platform_key"], "windows-x64")
+        self.assertEqual(win_x64["triple"], "x86_64-pc-windows-msvc")
+        self.assertEqual(win_x64["archive_ext"], "zip")
+        self.assertEqual(win_x64["binary_name"], "bsk.exe")
+
+        win_wow64 = bsk.detect_bsk_platform(
+            system="Windows",
+            env={"PROCESSOR_ARCHITECTURE": "x86", "PROCESSOR_ARCHITEW6432": "AMD64"},
+        )
+        self.assertEqual(win_wow64["platform_key"], "windows-x64")
+
+        win_arm64 = bsk.detect_bsk_platform(system="Windows", env={"PROCESSOR_ARCHITECTURE": "ARM64"})
+        self.assertEqual(win_arm64["platform_key"], "windows-arm64")
+
+        with self.assertRaises(bsk.BrowserSkillError):
+            bsk.detect_bsk_platform(system="FreeBSD", machine="amd64")
+
+    def test_install_browserskill_skips_when_already_installed(self):
+        status = {
+            "available": True,
+            "ready": True,
+            "bsk_path": "/usr/local/bin/bsk",
+            "version": "bsk 0.9.0",
+            "daemon_running": True,
+            "browser_connected": True,
+            "browsers": [{"id": "c1"}],
+            "message": "BrowserSkill is ready.",
+        }
+        with patch("browserskill_adapter.find_bsk_executable", return_value="/usr/local/bin/bsk"), \
+             patch("browserskill_adapter._probe_bsk_version", return_value="bsk 0.9.0"), \
+             patch("browserskill_adapter._run_official_bsk_installer") as mock_official, \
+             patch("browserskill_adapter.check_browserskill_status", return_value=status), \
+             patch("browserskill_adapter._run_bsk_doctor", return_value=(True, "ok")):
+            res = bsk.install_browserskill()
+        self.assertTrue(res["installed"])
+        self.assertTrue(res["already_installed"])
+        self.assertFalse(res["installed_now"])
+        self.assertEqual(res["method"], "existing")
+        mock_official.assert_not_called()
+
+    def test_install_browserskill_check_only_when_missing(self):
+        with patch("browserskill_adapter.find_bsk_executable", return_value=None):
+            res = bsk.install_browserskill(check_only=True)
+        self.assertFalse(res["installed"])
+        self.assertFalse(res["ready"])
+        self.assertIn("not installed", res["message"].lower())
+
+    def test_run_official_installer_macos_and_windows(self):
+        mac_plat = bsk.detect_bsk_platform(system="Darwin", machine="arm64")
+        with patch("browserskill_adapter._bsk_http_get_bytes", return_value=b"#!/bin/sh\necho ok\n"), \
+             patch("browserskill_adapter.shutil.which", return_value="/bin/sh"), \
+             patch("browserskill_adapter.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "done", "")) as mock_run:
+            ok, out = bsk._run_official_bsk_installer(mac_plat, "/tmp/bsk-bin")
+        self.assertTrue(ok)
+        self.assertEqual(out, "done")
+        self.assertEqual(mock_run.call_args.args[0][0], "/bin/sh")
+        self.assertEqual(mock_run.call_args.kwargs["env"]["BSK_INSTALL_DIR"], "/tmp/bsk-bin")
+
+        win_plat = bsk.detect_bsk_platform(system="Windows", machine="AMD64", env={})
+        with patch("browserskill_adapter._bsk_http_get_bytes", return_value=b"Write-Host ok\n"), \
+             patch("browserskill_adapter.shutil.which", return_value="powershell.exe"), \
+             patch("browserskill_adapter.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "installed", "")) as mock_run:
+            ok, out = bsk._run_official_bsk_installer(win_plat, r"C:\Users\u\.local\bin")
+        self.assertTrue(ok)
+        self.assertEqual(mock_run.call_args.args[0][0], "powershell.exe")
+        self.assertIn("-File", mock_run.call_args.args[0])
+
+    def test_python_release_fallback_macos_tarball_and_sha_check(self):
+        payload = b"#!/bin/sh\necho bsk 0.9.1\n"
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo("bsk")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        archive_bytes = tar_buf.getvalue()
+        sha_hex = hashlib.sha256(archive_bytes).hexdigest()
+        manifest = json.dumps({
+            "version": "0.9.1",
+            "assets": {"darwin-arm64": {"sha256": sha_hex}},
+        }).encode("utf-8")
+
+        mac_plat = bsk.detect_bsk_platform(system="Darwin", machine="arm64")
+        with tempfile.TemporaryDirectory() as td:
+            with patch("browserskill_adapter._bsk_http_get_bytes", side_effect=[manifest, archive_bytes]):
+                installed_path = bsk._install_bsk_via_release_archive(mac_plat, td)
+            self.assertEqual(installed_path, os.path.join(td, "bsk"))
+            self.assertEqual(Path(installed_path).read_bytes(), payload)
+
+            bad_manifest = json.dumps({
+                "version": "0.9.1",
+                "assets": {"darwin-arm64": {"sha256": "0" * 64}},
+            }).encode("utf-8")
+            with patch("browserskill_adapter._bsk_http_get_bytes", side_effect=[bad_manifest, archive_bytes]):
+                with self.assertRaises(bsk.BrowserSkillError):
+                    bsk._install_bsk_via_release_archive(mac_plat, td)
+
+    def test_python_release_fallback_windows_zip_stops_daemon_on_upgrade(self):
+        payload = b"MZ-fake-bsk-exe"
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("bsk.exe", payload)
+        archive_bytes = zip_buf.getvalue()
+        sha_hex = hashlib.sha256(archive_bytes).hexdigest()
+        manifest = json.dumps({
+            "version": "0.9.1",
+            "assets": {"windows-x64": {"sha256": sha_hex}},
+        }).encode("utf-8")
+
+        win_plat = bsk.detect_bsk_platform(system="Windows", machine="AMD64", env={})
+        with tempfile.TemporaryDirectory() as td:
+            existing = Path(td) / "bsk.exe"
+            existing.write_bytes(b"old-exe")
+            with patch("browserskill_adapter._bsk_http_get_bytes", side_effect=[manifest, archive_bytes]), \
+                 patch("browserskill_adapter.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as mock_stop:
+                installed_path = bsk._install_bsk_via_release_archive(win_plat, td)
+            self.assertEqual(installed_path, str(existing))
+            self.assertEqual(existing.read_bytes(), payload)
+            self.assertEqual(mock_stop.call_args.args[0][1:], ["daemon", "stop"])
+
+    def test_python_release_fallback_rejects_unlisted_windows_arm64(self):
+        manifest = json.dumps({"version": "0.9.1", "assets": {"windows-x64": {"sha256": "abc"}}}).encode("utf-8")
+        win_arm = bsk.detect_bsk_platform(system="Windows", env={"PROCESSOR_ARCHITECTURE": "ARM64"})
+        with tempfile.TemporaryDirectory() as td:
+            with patch("browserskill_adapter._bsk_http_get_bytes", return_value=manifest):
+                with self.assertRaises(bsk.BrowserSkillError):
+                    bsk._install_bsk_via_release_archive(win_arm, td)
+
+    def test_skill_md_requires_browserskill_install_first_for_windows_and_macos(self):
+        skill_path = os.path.join(repo_root, "SKILL.md")
+        content = Path(skill_path).read_text(encoding="utf-8")
+        self.assertIn("browserskill_adapter.py install", content)
+        self.assertIn("Windows", content)
+        self.assertIn("macOS", content)
 
 
 if __name__ == "__main__":

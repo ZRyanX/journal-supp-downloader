@@ -22,18 +22,29 @@ Key Features:
 import argparse
 import atexit
 import base64
+import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import uuid
 import warnings
+import zipfile
 from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional, Tuple
+
+
+BSK_REPO_DEFAULT = "Tencent/BrowserSkill"
+BSK_CHROME_EXTENSION_URL = "https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi"
+BSK_EDGE_EXTENSION_URL = "https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg"
 
 
 class BrowserSkillError(Exception):
@@ -65,10 +76,11 @@ class BrowserSkillExecutionError(BrowserSkillError):
     pass
 
 
-def find_bsk_executable() -> Optional[str]:
+def find_bsk_executable(install_dir: Optional[str] = None) -> Optional[str]:
     """
     Locates the BrowserSkill (bsk) CLI executable path across macOS, Linux, and Windows.
     Checks:
+      0. Explicit install_dir argument (if provided)
       1. BSK_BIN or BSK_PATH environment variables
       2. BSK_INSTALL_DIR environment variable
       3. BSK_HOME environment variable ($BSK_HOME/bin/bsk)
@@ -76,6 +88,13 @@ def find_bsk_executable() -> Optional[str]:
       5. Common user installation paths (~/.local/bin, ~/.cargo/bin, ~/.bsk/bin, etc.)
     Returns absolute path or None.
     """
+    if install_dir:
+        resolved_dir = os.path.abspath(os.path.expanduser(install_dir))
+        for fname in ("bsk", "bsk.exe"):
+            p = os.path.join(resolved_dir, fname)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return os.path.abspath(p)
+
     for env_key in ("BSK_BIN", "BSK_PATH"):
         env_val = os.environ.get(env_key)
         if env_val and os.path.isfile(env_val) and os.access(env_val, os.X_OK):
@@ -119,6 +138,7 @@ def find_bsk_executable() -> Optional[str]:
         prog_files = os.environ.get("ProgramFiles", "C:\\Program Files")
         user_prof = os.environ.get("USERPROFILE", home)
         candidates.extend([
+            os.path.join(user_prof, ".local", "bin", "bsk.exe"),
             os.path.join(local_app, "BrowserSkill", "bsk.exe"),
             os.path.join(local_app, "bsk", "bsk.exe"),
             os.path.join(prog_files, "BrowserSkill", "bsk.exe"),
@@ -130,6 +150,474 @@ def find_bsk_executable() -> Optional[str]:
             return os.path.abspath(c)
 
     return None
+
+
+def detect_bsk_platform(
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Return normalized OS/architecture/release-triple metadata for BrowserSkill installation."""
+    env_map = os.environ if env is None else env
+    raw_sys = system if system is not None else (platform.system() or sys.platform)
+    sys_norm = str(raw_sys).strip().lower()
+
+    if sys_norm == "darwin":
+        os_id = "darwin"
+    elif sys_norm.startswith("linux"):
+        os_id = "linux"
+    elif sys_norm in ("windows", "win32") or sys_norm.startswith("win"):
+        os_id = "windows"
+    else:
+        raise BrowserSkillError(
+            f"Unsupported OS for BrowserSkill installation: {raw_sys} (macOS, Windows, and Linux supported)"
+        )
+
+    if machine is not None:
+        raw_arch = machine
+    elif os_id == "windows":
+        # Prefer WOW64 native architecture env vars on Windows (mirrors install.ps1).
+        raw_arch = (
+            env_map.get("PROCESSOR_ARCHITEW6432")
+            or env_map.get("PROCESSOR_ARCHITECTURE")
+            or platform.machine()
+        )
+    else:
+        raw_arch = platform.machine()
+
+    arch_norm = str(raw_arch or "").strip().lower()
+    if arch_norm in ("arm64", "aarch64"):
+        arch_id = "arm64"
+    elif arch_norm in ("x86_64", "amd64", "x64"):
+        arch_id = "x64"
+    else:
+        raise BrowserSkillError(
+            f"Unsupported CPU architecture for BrowserSkill on {os_id}: {raw_arch}"
+        )
+
+    triple_map = {
+        ("darwin", "arm64"): ("aarch64-apple-darwin", "tar.gz", "bsk"),
+        ("darwin", "x64"): ("x86_64-apple-darwin", "tar.gz", "bsk"),
+        ("linux", "arm64"): ("aarch64-unknown-linux-musl", "tar.gz", "bsk"),
+        ("linux", "x64"): ("x86_64-unknown-linux-musl", "tar.gz", "bsk"),
+        ("windows", "x64"): ("x86_64-pc-windows-msvc", "zip", "bsk.exe"),
+        ("windows", "arm64"): ("aarch64-pc-windows-msvc", "zip", "bsk.exe"),
+    }
+    triple, archive_ext, binary_name = triple_map[(os_id, arch_id)]
+    return {
+        "os": os_id,
+        "arch": arch_id,
+        "platform_key": f"{os_id}-{arch_id}",
+        "triple": triple,
+        "archive_ext": archive_ext,
+        "binary_name": binary_name,
+    }
+
+
+def resolve_bsk_install_dir(
+    install_dir: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> str:
+    """Resolve the user-local installation directory for the bsk CLI binary."""
+    env_map = os.environ if env is None else env
+    raw = (install_dir or "").strip() or (env_map.get("BSK_INSTALL_DIR") or "").strip()
+    if not raw:
+        home = env_map.get("USERPROFILE") if sys.platform.startswith("win") and env_map.get("USERPROFILE") else os.path.expanduser("~")
+        raw = os.path.join(home, ".local", "bin")
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def _prepend_dir_to_process_path(directory: str) -> None:
+    """Ensure *directory* is on the current process PATH so subsequent bsk calls resolve cleanly."""
+    if not directory:
+        return
+    current = os.environ.get("PATH", "")
+    parts = [p for p in current.split(os.pathsep) if p]
+    norm_target = os.path.normcase(os.path.abspath(directory))
+    if any(os.path.normcase(os.path.abspath(p)) == norm_target for p in parts):
+        return
+    os.environ["PATH"] = directory + (os.pathsep + current if current else "")
+
+
+def _bsk_http_get_bytes(url: str, timeout: float = 30.0) -> bytes:
+    """Download *url* via urllib with explicit timeout and user-agent."""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "journal-supp-downloader-bsk-setup/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _probe_bsk_version(bsk_bin: str, timeout: float = 4.0) -> Optional[str]:
+    """Run ``bsk --version`` and return version string on success, else None."""
+    try:
+        res = subprocess.run(
+            [bsk_bin, "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        if res.returncode == 0:
+            return (res.stdout or res.stderr).strip() or "unknown"
+    except Exception:
+        pass
+    return None
+
+
+def _run_official_bsk_installer(
+    platform_info: Dict[str, str],
+    install_dir: str,
+    *,
+    repo: str = BSK_REPO_DEFAULT,
+    version: Optional[str] = None,
+    timeout: float = 120.0,
+) -> Tuple[bool, str]:
+    """Run Tencent/BrowserSkill's official install.sh (macOS/Linux) or install.ps1 (Windows)."""
+    proc_env = os.environ.copy()
+    proc_env["BSK_REPO"] = repo
+    proc_env["BSK_INSTALL_DIR"] = install_dir
+    if version:
+        proc_env["BSK_VERSION"] = version.lstrip("v")
+
+    os_id = platform_info["os"]
+    with tempfile.TemporaryDirectory(prefix="bsk-installer-") as tmp_dir:
+        if os_id in ("darwin", "linux"):
+            sh_bin = shutil.which("sh") or "/bin/sh"
+            if not os.path.exists(sh_bin) and not shutil.which("sh"):
+                return False, "POSIX shell 'sh' not found"
+            script_url = f"https://raw.githubusercontent.com/{repo}/main/install.sh"
+            script_path = os.path.join(tmp_dir, "install.sh")
+            try:
+                script_bytes = _bsk_http_get_bytes(script_url, timeout=min(timeout, 30.0))
+                with open(script_path, "wb") as f:
+                    f.write(script_bytes)
+            except Exception as exc:
+                return False, f"Failed to download install.sh: {exc}"
+            try:
+                res = subprocess.run(
+                    [sh_bin, script_path],
+                    env=proc_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=timeout,
+                )
+            except Exception as exc:
+                return False, f"Failed executing install.sh: {exc}"
+            output = (res.stdout or "").strip()
+            if res.returncode != 0:
+                return False, f"install.sh exited with {res.returncode}: {output}"
+            return True, output
+
+        # Windows PowerShell path
+        ps_bin = (
+            shutil.which("pwsh")
+            or shutil.which("powershell")
+            or shutil.which("powershell.exe")
+        )
+        if not ps_bin:
+            sys_root = proc_env.get("SystemRoot", r"C:\Windows")
+            candidate_ps = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+            if os.path.isfile(candidate_ps):
+                ps_bin = candidate_ps
+        if not ps_bin:
+            return False, "PowerShell executable not found on Windows"
+
+        script_url = f"https://raw.githubusercontent.com/{repo}/main/install.ps1"
+        script_path = os.path.join(tmp_dir, "install.ps1")
+        try:
+            script_bytes = _bsk_http_get_bytes(script_url, timeout=min(timeout, 30.0))
+            with open(script_path, "wb") as f:
+                f.write(script_bytes)
+            cmd = [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path]
+        except Exception as exc:
+            # Fallback to PowerShell TLS 1.2 web fetch in case Python SSL store lacks corporate/root certs.
+            ps_inline = (
+                "[Net.ServicePointManager]::SecurityProtocol = "
+                "[Net.SecurityProtocolType]::Tls12 -bor [Net.ServicePointManager]::SecurityProtocol; "
+                f"irm '{script_url}' | iex"
+            )
+            cmd = [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_inline]
+
+        try:
+            res = subprocess.run(
+                cmd,
+                env=proc_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=timeout,
+            )
+        except Exception as exc:
+            return False, f"Failed executing install.ps1: {exc}"
+        output = (res.stdout or "").strip()
+        if res.returncode != 0:
+            return False, f"install.ps1 exited with {res.returncode}: {output}"
+        return True, output
+
+
+def _install_bsk_via_release_archive(
+    platform_info: Dict[str, str],
+    install_dir: str,
+    *,
+    repo: str = BSK_REPO_DEFAULT,
+    version: Optional[str] = None,
+    timeout: float = 120.0,
+) -> str:
+    """Cross-platform pure-Python installer downloading and verifying GitHub Release assets."""
+    github_base = f"https://github.com/{repo}"
+    clean_version = version.lstrip("v") if version else None
+
+    manifest: Optional[Dict[str, Any]] = None
+    if clean_version:
+        tag = f"cli-v{clean_version}"
+        manifest_url = f"{github_base}/releases/download/{tag}/version.json"
+        try:
+            manifest = json.loads(_bsk_http_get_bytes(manifest_url, timeout=min(timeout, 25.0)).decode("utf-8"))
+        except Exception:
+            manifest = None
+    else:
+        manifest_url = f"{github_base}/releases/latest/download/version.json"
+        try:
+            manifest = json.loads(_bsk_http_get_bytes(manifest_url, timeout=min(timeout, 25.0)).decode("utf-8"))
+        except Exception as exc:
+            raise BrowserSkillError(f"Could not fetch BrowserSkill version.json from {manifest_url}: {exc}") from exc
+        clean_version = str((manifest or {}).get("version") or "").strip().lstrip("v")
+        if not clean_version:
+            raise BrowserSkillError("Could not parse BrowserSkill version from version.json")
+        tag = f"cli-v{clean_version}"
+
+    platform_key = platform_info["platform_key"]
+    assets = manifest.get("assets") if isinstance(manifest, dict) else None
+    asset = assets.get(platform_key) if isinstance(assets, dict) else None
+    if platform_info["os"] == "windows" and platform_info["arch"] == "arm64" and not asset:
+        raise BrowserSkillError(f"version.json does not list a Windows ARM64 package for bsk {clean_version}")
+
+    expected_sha = str(asset.get("sha256") or "").strip().lower() if isinstance(asset, dict) else ""
+    archive_name = f"bsk-v{clean_version}-{platform_info['triple']}.{platform_info['archive_ext']}"
+    download_url = f"{github_base}/releases/download/{tag}/{archive_name}"
+
+    with tempfile.TemporaryDirectory(prefix="bsk-py-install-") as tmp_dir:
+        archive_path = os.path.join(tmp_dir, archive_name)
+        try:
+            archive_bytes = _bsk_http_get_bytes(download_url, timeout=timeout)
+        except Exception as exc:
+            raise BrowserSkillError(f"Failed downloading {download_url}: {exc}") from exc
+
+        if expected_sha:
+            actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
+            if actual_sha != expected_sha:
+                raise BrowserSkillError(
+                    f"Checksum mismatch for {archive_name}: expected {expected_sha}, got {actual_sha}"
+                )
+
+        with open(archive_path, "wb") as f:
+            f.write(archive_bytes)
+
+        binary_name = platform_info["binary_name"]
+        extracted_bytes: Optional[bytes] = None
+        if platform_info["archive_ext"] == "tar.gz":
+            with tarfile.open(archive_path, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.isfile() and os.path.basename(member.name) == binary_name:
+                        f_obj = tf.extractfile(member)
+                        if f_obj is not None:
+                            extracted_bytes = f_obj.read()
+                            break
+        else:
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for info in zf.infolist():
+                    if not info.is_dir() and os.path.basename(info.filename) == binary_name:
+                        extracted_bytes = zf.read(info.filename)
+                        break
+
+        if not extracted_bytes:
+            raise BrowserSkillError(f"{binary_name} not found inside downloaded archive {archive_name}")
+
+        os.makedirs(install_dir, exist_ok=True)
+        target_path = os.path.join(install_dir, binary_name)
+        staged_path = os.path.join(install_dir, f".{binary_name}.install-{uuid.uuid4().hex}")
+        try:
+            with open(staged_path, "wb") as f:
+                f.write(extracted_bytes)
+            if platform_info["os"] != "windows":
+                os.chmod(staged_path, 0o755)
+            elif os.path.exists(target_path):
+                # Mirror install.ps1: stop running daemon before replacing bsk.exe on Windows.
+                stop_res = subprocess.run(
+                    [staged_path, "daemon", "stop"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=15.0,
+                )
+                if stop_res.returncode != 0:
+                    raise BrowserSkillError(
+                        "Could not stop running bsk daemon on Windows before replacing bsk.exe; "
+                        "stop any active bsk daemon and retry."
+                    )
+            os.replace(staged_path, target_path)
+            if platform_info["os"] != "windows":
+                os.chmod(target_path, 0o755)
+            return target_path
+        except Exception:
+            if os.path.exists(staged_path):
+                try:
+                    os.remove(staged_path)
+                except OSError:
+                    pass
+            raise
+
+
+def _run_bsk_doctor(bsk_bin: str, timeout: float = 10.0) -> Tuple[Optional[bool], str]:
+    """Run ``bsk doctor`` capturing combined output without leaking raw stdout."""
+    try:
+        res = subprocess.run(
+            [bsk_bin, "doctor"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
+        return (res.returncode == 0), (res.stdout or "").strip()
+    except Exception as exc:
+        return None, str(exc)
+
+
+def install_browserskill(
+    *,
+    install_dir: Optional[str] = None,
+    version: Optional[str] = None,
+    repo: str = BSK_REPO_DEFAULT,
+    force: bool = False,
+    check_only: bool = False,
+    run_doctor: bool = True,
+    timeout: float = 120.0,
+) -> Dict[str, Any]:
+    """
+    Ensure the BrowserSkill (bsk) CLI dependency is installed for Windows or macOS (and Linux).
+
+    - Checks if ``bsk`` is already installed and responsive (idempotent unless *force* or *version* is set).
+    - If missing (and not *check_only*), tries Tencent/BrowserSkill's official installer
+      (``install.ps1`` on Windows, ``install.sh`` on macOS/Linux) and falls back to verified
+      pure-Python GitHub Release extraction with SHA-256 checksum validation.
+    - Runs ``bsk --version``, ``check_browserskill_status``, and optional ``bsk doctor`` to report
+      whether the Chrome/Edge browser extension is connected or needs manual browser installation.
+    """
+    if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo or ""):
+        raise BrowserSkillError(f"Invalid GitHub repository specification: {repo!r}")
+
+    platform_info = detect_bsk_platform()
+    target_install_dir = resolve_bsk_install_dir(install_dir)
+    extension_urls = {
+        "chrome": BSK_CHROME_EXTENSION_URL,
+        "edge": BSK_EDGE_EXTENSION_URL,
+    }
+
+    existing_exe = find_bsk_executable(install_dir=install_dir)
+    existing_ver = _probe_bsk_version(existing_exe) if existing_exe else None
+
+    already_installed = False
+    installed_now = False
+    method = None
+    installer_notes: List[str] = []
+    exe: Optional[str] = None
+    version_str: Optional[str] = None
+
+    if existing_exe and existing_ver and not force and not version:
+        exe = existing_exe
+        version_str = existing_ver
+        already_installed = True
+        method = "existing"
+    elif check_only:
+        return {
+            "installed": False,
+            "already_installed": False,
+            "installed_now": False,
+            "method": None,
+            "platform": platform_info,
+            "install_dir": target_install_dir,
+            "bsk_path": existing_exe,
+            "version": existing_ver,
+            "daemon_running": False,
+            "browser_connected": False,
+            "ready": False,
+            "doctor_ok": None,
+            "doctor_output": None,
+            "extension_urls": extension_urls,
+            "notes": [],
+            "message": (
+                "BrowserSkill (bsk) CLI is not installed yet. "
+                "Run 'python scripts/browserskill_adapter.py install' to install it."
+            ),
+        }
+    else:
+        ok, installer_msg = _run_official_bsk_installer(
+            platform_info,
+            target_install_dir,
+            repo=repo,
+            version=version,
+            timeout=timeout,
+        )
+        if ok:
+            method = "official_installer"
+            if installer_msg:
+                installer_notes.append(installer_msg)
+            exe = find_bsk_executable(install_dir=target_install_dir)
+            version_str = _probe_bsk_version(exe) if exe else None
+
+        if not ok or not exe or not version_str:
+            if not ok and installer_msg:
+                installer_notes.append(f"Official installer fallback: {installer_msg}")
+            exe = _install_bsk_via_release_archive(
+                platform_info,
+                target_install_dir,
+                repo=repo,
+                version=version,
+                timeout=timeout,
+            )
+            method = "python_release_fallback"
+            version_str = _probe_bsk_version(exe)
+            if not version_str:
+                raise BrowserSkillError(f"Installed bsk binary at {exe} failed '--version' check")
+
+        installed_now = True
+
+    _prepend_dir_to_process_path(os.path.dirname(exe))
+    status_info = check_browserskill_status(bsk_bin=exe, timeout=8.0)
+    doctor_ok, doctor_output = _run_bsk_doctor(exe) if run_doctor else (None, None)
+
+    ready = bool(status_info.get("ready"))
+    if ready:
+        msg = f"BrowserSkill CLI ({version_str}) and browser extension are ready."
+    else:
+        msg = (
+            f"BrowserSkill CLI ({version_str}) is installed at {exe}, "
+            f"but browser extension is not connected yet ({status_info.get('message')}). "
+            f"Install/enable the extension in Chrome ({BSK_CHROME_EXTENSION_URL}) or Edge ({BSK_EDGE_EXTENSION_URL})."
+        )
+
+    return {
+        "installed": True,
+        "already_installed": already_installed,
+        "installed_now": installed_now,
+        "method": method,
+        "platform": platform_info,
+        "install_dir": target_install_dir,
+        "bsk_path": exe,
+        "version": version_str,
+        "daemon_running": bool(status_info.get("daemon_running")),
+        "browser_connected": bool(status_info.get("browser_connected")),
+        "browsers": status_info.get("browsers", []),
+        "ready": ready,
+        "doctor_ok": doctor_ok,
+        "doctor_output": doctor_output,
+        "extension_urls": extension_urls,
+        "notes": installer_notes,
+        "message": msg,
+    }
 
 
 def is_browserskill_available(timeout: float = 2.0) -> bool:
@@ -199,7 +687,7 @@ def _parse_json_safely(raw_text: str) -> Optional[Any]:
 
 
 def check_browserskill_status(
-    bsk_bin: Optional[str] = None, timeout: float = 4.0
+    bsk_bin: Optional[str] = None, timeout: float = 8.0
 ) -> Dict[str, Any]:
     """
     Queries BrowserSkill daemon and extension status via 'bsk status'.
@@ -225,7 +713,7 @@ def check_browserskill_status(
             "browsers": [],
             "message": (
                 "BrowserSkill (bsk) executable not found. "
-                "Install via: https://github.com/Tencent/BrowserSkill"
+                "Run 'python scripts/browserskill_adapter.py install' or install via: https://github.com/Tencent/BrowserSkill"
             ),
             "raw": None,
         }
@@ -337,7 +825,8 @@ class BrowserSkillSession:
 
         if not self.bsk_bin:
             raise BrowserSkillUnavailableError(
-                "BrowserSkill CLI (bsk) is not installed or not found in PATH."
+                "BrowserSkill CLI (bsk) is not installed or not found in PATH. "
+                "Run 'python scripts/browserskill_adapter.py install' first."
             )
 
     def start(self) -> str:
@@ -1003,7 +1492,7 @@ def fetch_page_via_browserskill(
     if not exe:
         raise BrowserSkillUnavailableError(
             "Tencent BrowserSkill (bsk) executable not found. "
-            "Please install BrowserSkill from https://github.com/Tencent/BrowserSkill"
+            "Run 'python scripts/browserskill_adapter.py install' or install via https://github.com/Tencent/BrowserSkill"
         )
 
     # Normalize DOI input
@@ -1225,11 +1714,18 @@ def add_browserskill_arguments(parser):
     modes.add_argument("--no-bsk", action="store_true", help="Disable BrowserSkill (default)")
     parser.add_argument("--bsk-browser", default=None, help="Bind to a BrowserSkill browser instance ID or label")
     parser.add_argument("--bsk-tab", default=None, help="Borrow this user tab until the download run finishes")
+    parser.add_argument("--install-bsk", action="store_true",
+                        help="Ensure the BrowserSkill (bsk) CLI dependency is installed (Windows/macOS/Linux) before running")
 
 
 def runtime_from_args(args, parser):
     if args.no_bsk and (args.bsk_browser or args.bsk_tab):
         parser.error("--no-bsk cannot be combined with --bsk-browser or --bsk-tab")
+    if args.no_bsk and getattr(args, "install_bsk", False):
+        parser.error("--no-bsk cannot be combined with --install-bsk")
+    if getattr(args, "install_bsk", False):
+        install_info = install_browserskill(run_doctor=False)
+        print(f"  [BrowserSkill Setup] {install_info['message']}")
     if (args.bsk_browser or args.bsk_tab) and not args.bsk_auto:
         args.browserskill = True
     return BrowserSkillRuntime(enabled=args.browserskill or args.bsk_auto,
@@ -1242,6 +1738,7 @@ def main():
         description="Tencent BrowserSkill (bsk) Adapter Interface for journal-supp-downloader",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Commands:
+  install                  Install BrowserSkill (bsk) CLI dependency for Windows/macOS/Linux
   status                   Check BrowserSkill installation, daemon, and connected browsers
   doctor                   Run 'bsk doctor' diagnostics
   sessions                 List active browser sessions ('bsk session list')
@@ -1254,6 +1751,24 @@ def main():
         """,
     )
     subparsers = parser.add_subparsers(dest="subcommand", help="Subcommand to execute")
+
+    # Subcommand: install
+    install_parser = subparsers.add_parser(
+        "install",
+        help="Ensure BrowserSkill (bsk) CLI is installed for the current OS (Windows/macOS/Linux)",
+    )
+    install_parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    install_parser.add_argument("--force", action="store_true", help="Reinstall even if bsk is already installed")
+    install_parser.add_argument("--check-only", action="store_true", help="Check installation status without installing")
+    install_parser.add_argument("--install-dir", default=None, help="Override target directory (default: ~/.local/bin)")
+    install_parser.add_argument("--version", default=None, help="Pin specific bsk CLI version (e.g. 0.9.0)")
+    install_parser.add_argument("--skip-doctor", action="store_true", help="Skip running 'bsk doctor' after setup")
+    install_parser.add_argument(
+        "--require-extension",
+        action="store_true",
+        help="Exit with non-zero status if browser extension is not connected yet",
+    )
+    install_parser.add_argument("--timeout", type=float, default=120.0, help="Download/installer timeout in seconds")
 
     # Subcommand: status
     status_parser = subparsers.add_parser("status", help="Check BrowserSkill health & connected browsers")
@@ -1300,7 +1815,49 @@ def main():
 
     args = parser.parse_args()
 
-    if not args.subcommand or args.subcommand == "status":
+    if args.subcommand == "install":
+        try:
+            info = install_browserskill(
+                install_dir=args.install_dir,
+                version=args.version,
+                force=args.force,
+                check_only=args.check_only,
+                run_doctor=not args.skip_doctor,
+                timeout=args.timeout,
+            )
+        except Exception as exc:
+            if getattr(args, "json", False):
+                print(json.dumps({"installed": False, "ready": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"Error installing BrowserSkill (bsk): {exc}", file=sys.stderr)
+            sys.exit(1)
+
+        ok_exit = bool(info["installed"]) and (not args.require_extension or bool(info["ready"]))
+        if getattr(args, "json", False):
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            sys.exit(0 if ok_exit else 1)
+
+        plat = info["platform"]
+        print(f"BrowserSkill Setup ({plat['platform_key']}):")
+        print(f"  CLI Installed:      {info['installed']} ({info['method'] or 'not installed'})")
+        print(f"  Executable:         {info['bsk_path'] or 'Not found'}")
+        print(f"  Version:            {info['version'] or 'N/A'}")
+        print(f"  Daemon Running:     {info['daemon_running']}")
+        print(f"  Browser Connected:  {info['browser_connected']}")
+        if info.get("doctor_ok") is not None:
+            print(f"  bsk doctor OK:      {info['doctor_ok']}")
+        if info.get("doctor_output"):
+            print("  bsk doctor output:")
+            for line in str(info["doctor_output"]).splitlines():
+                print(f"    {line}")
+        print(f"  Status Message:     {info['message']}")
+        if not info.get("browser_connected"):
+            print("  Browser Extensions:")
+            print(f"    Chrome / Chromium: {BSK_CHROME_EXTENSION_URL}")
+            print(f"    Microsoft Edge:    {BSK_EDGE_EXTENSION_URL}")
+        sys.exit(0 if ok_exit else 1)
+
+    elif not args.subcommand or args.subcommand == "status":
         info = check_browserskill_status()
         ready = info["available"] and info["daemon_running"] and info["browser_connected"]
         if getattr(args, "json", False):

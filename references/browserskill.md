@@ -2,9 +2,23 @@
 
 本项目通过外部 `bsk` CLI 接入 [Tencent/BrowserSkill](https://github.com/Tencent/BrowserSkill)，不内置浏览器扩展或 daemon。需要使用已有登录态、借用文章标签页或诊断浏览器下载失败时阅读本说明。
 
-## 配置
+## 配置（运行技能前第一步，兼容 Windows 与 macOS）
 
-按 [官方安装说明](https://github.com/Tencent/BrowserSkill#quick-start) 安装 CLI 和 Chrome/Edge 扩展，启用扩展连接。然后检查：
+本技能支持通过统一脚本为当前电脑自动安装 **BrowserSkill (`bsk`)** CLI（兼容 **Windows** 与 **macOS** / Linux）：
+
+```bash
+# 运行前第一步：自动检测系统与架构，已安装则跳过，未安装则自动安装
+python scripts/browserskill_adapter.py install
+
+# 仅检测不安装 / 强制重装 / JSON 输出
+python scripts/browserskill_adapter.py install --check-only --json
+python scripts/browserskill_adapter.py install --force
+```
+
+- **macOS / Linux**：优先下载执行官方 `install.sh` 安装到 `~/.local/bin/bsk`，失败时回退至 Python 下载 GitHub Releases `.tar.gz` 并校验 SHA-256。
+- **Windows**：优先通过 PowerShell 执行官方 `install.ps1` 安装到 `%USERPROFILE%\.local\bin\bsk.exe` 并写入用户 `PATH`，失败时回退至 Python 下载 `.zip` 并校验 SHA-256。
+
+随后按浏览器安装并启用 [Chrome Web Store 扩展](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi) 或 [Microsoft Edge 扩展](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg)（若扩展尚未安装，请由用户在浏览器中完成添加与连接）。然后检查：
 
 ```bash
 bsk --version

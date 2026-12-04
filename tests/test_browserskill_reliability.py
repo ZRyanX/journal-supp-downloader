@@ -295,6 +295,19 @@ def test_cli_browser_selector_enables_integration_and_rejects_conflict():
     args = parser.parse_args(["--no-bsk", "--bsk-browser", "edge"])
     with pytest.raises(SystemExit):
         bsk.runtime_from_args(args, parser)
+    args = parser.parse_args(["--no-bsk", "--install-bsk"])
+    with pytest.raises(SystemExit):
+        bsk.runtime_from_args(args, parser)
+
+
+def test_cli_install_bsk_flag_runs_installer():
+    parser = argparse.ArgumentParser()
+    bsk.add_browserskill_arguments(parser)
+    args = parser.parse_args(["--install-bsk"])
+    with patch.object(bsk, "install_browserskill", return_value={"message": "ok"}) as mock_install:
+        runtime = bsk.runtime_from_args(args, parser)
+    mock_install.assert_called_once_with(run_doctor=False)
+    assert not runtime.enabled
 
 
 def test_requested_browser_failure_is_not_swallowed_by_download_helper(tmp_path):

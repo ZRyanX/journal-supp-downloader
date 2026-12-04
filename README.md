@@ -51,17 +51,23 @@ Built with core components from [scansci-pdf](https://github.com/Rimagination/sc
 
 Requires **Python 3.11** or higher.
 
-1. **Install core Python dependencies**:
+1. **Step 1 (Before Running the Skill) — Install BrowserSkill (`bsk`) Dependency (Windows & macOS compatible)**:
+   ```bash
+   python scripts/browserskill_adapter.py install
+   ```
+   This automatically detects your OS/architecture (Windows x64/ARM64 via PowerShell `install.ps1` + verified `.zip` fallback; macOS Apple Silicon/Intel & Linux via `install.sh` + verified `.tar.gz` fallback), skips re-installation if `bsk` is already installed, runs `bsk doctor`, and guides Chrome/Edge extension connection if not yet connected.
+
+2. **Install core Python dependencies**:
    ```bash
    pip install -r requirements.txt
    ```
 
-2. **Install Scrapling browser runtime (for Cloudflare / dynamic page bypass)**:
+3. **Install Scrapling browser runtime (for Cloudflare / dynamic page bypass)**:
    ```bash
    scrapling install
    ```
 
-3. *(Optional)* **Install MarkItDown format conversion dependencies**:
+4. *(Optional)* **Install MarkItDown format conversion dependencies**:
    ```bash
    pip install -r requirements-conversion.txt
    ```
@@ -118,7 +124,7 @@ python scripts/scansci_supp_downloader.py "<url_or_doi>" --bsk --bsk-tab <tab-id
 
 ### 3. Tencent BrowserSkill Diagnostics & Adapter (`browserskill_adapter.py`)
 
-[Tencent/BrowserSkill](https://github.com/Tencent/BrowserSkill) is an optional external runtime (`bsk` CLI + browser extension). See [references/browserskill.md](references/browserskill.md) for mode details, compatibility, and troubleshooting.
+[Tencent/BrowserSkill](https://github.com/Tencent/BrowserSkill) provides the live-browser bridge (`bsk` CLI + browser extension). Run `python scripts/browserskill_adapter.py install` as Step 1 before using the skill (supports Windows and macOS), or pass `--install-bsk` on a downloader run. See [references/browserskill.md](references/browserskill.md) for mode details, compatibility, and troubleshooting.
 
 **Behavior**: When neither `--bsk` nor `--no-bsk` is passed, standard HTTP/headless tiers run first; only if `Tier 3-Auto` triggers and an active `bsk` daemon + browser connection is detected will it automatically attach (`--no-bsk` disables this completely). Passing `--bsk` prioritizes BrowserSkill on initial fetch; `--bsk-auto` opts into on-demand recovery explicitly; specifying `--bsk-browser` or `--bsk-tab` enables BrowserSkill automatically.
 

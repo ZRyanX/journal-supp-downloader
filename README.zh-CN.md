@@ -49,12 +49,18 @@
 
 项目要求 **Python 3.11** 或更高版本。
 
-1. **克隆项目并安装 Python 依赖**：
+1. **第一步（运行技能前必做）— 安装 BrowserSkill (`bsk`) 依赖（兼容 Windows 与 macOS）**：
+   ```bash
+   python scripts/browserskill_adapter.py install
+   ```
+   该命令会自动识别当前系统与架构（**Windows** 优先调用 PowerShell `install.ps1` 并支持 `.zip` + SHA-256 回退，**macOS** / Linux 优先调用 `install.sh` 并支持 `.tar.gz` + SHA-256 回退；已安装则幂等跳过），执行 `bsk doctor` 检查，并在尚未连接扩展时提示安装 Chrome / Edge 扩展。
+
+2. **安装 Python 核心依赖**：
    ```bash
    pip install -r requirements.txt
    ```
 
-2. **安装 Scrapling 浏览器内核（用于绕过 Cloudflare）**：
+3. **安装 Scrapling 浏览器内核**：
    ```bash
    scrapling install
    ```
@@ -109,7 +115,7 @@ python scripts/scansci_supp_downloader.py "<url_or_doi>" --bsk --bsk-tab <tab-id
 
 ### 3. Tencent BrowserSkill 独立协同与管理工具 (`browserskill_adapter.py`)
 
-BrowserSkill 保持为外部可选依赖，需要单独安装 `bsk` CLI 和浏览器扩展。[接入、兼容性与故障处理](references/browserskill.md) 提供完整说明。
+运行技能前的第一步应先执行 `python scripts/browserskill_adapter.py install` 为当前电脑（Windows / macOS）安装 `bsk` CLI 并检查 Chrome/Edge 扩展连接（也可在下载器命令中附加 `--install-bsk`）。[接入、兼容性与故障处理](references/browserskill.md) 提供完整说明。
 
 **模式说明**：默认情况下，未传 `--bsk` 时常规页面优先直连抓取，仅当 `Tier 3-Auto` 触发且检测到 `bsk` 守护进程与浏览器已连接时按需接入（传入 `--no-bsk` 可彻底禁用）；传入 `--bsk` 则从页面阶段开始优先使用 BrowserSkill；`--bsk-auto` 显式声明失败/缺漏时按需恢复；指定 `--bsk-browser` / `--bsk-tab` 会自动启用接入（与 `--bsk-auto` 合用时保持按需模式）。
 

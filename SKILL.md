@@ -1,34 +1,45 @@
 ---
 name: journal-supp-downloader
-description: 从 DOI 或期刊文章链接识别、下载和校验独立的补充材料、附表及数据附件。默认直连并在受阻或漏检时按序自动分级接管浏览器（bsk → 本地 Chrome CDP → 独立有头 Chrome）。支持 Elsevier、Springer、Nature、Wiley、Silverchair/GSW、Atypon、RSC、Cambridge、Frontiers、Copernicus、PeerJ、MDPI、SciEngine、OJS/J-STAGE/中文期刊，以及 PMC、Figshare、ScienceBase、DiVA 等仓储与 Crossref 多出版商回退；可选复用 Tencent BrowserSkill。不用于提取正文内联表格。
+description: 从 DOI 或期刊文章链接识别、下载和校验独立的补充材料、附表及数据附件。运行前第一步先为当前电脑（兼容 Windows 与 macOS）安装并校验 BrowserSkill (`bsk`) 依赖，默认直连并在受阻或漏检时按序自动分级接管浏览器（bsk → 本地 Chrome CDP → 独立有头 Chrome）。支持 Elsevier、Springer、Nature、Wiley、Silverchair/GSW、Atypon、RSC、Cambridge、Frontiers、Copernicus、PeerJ、MDPI、SciEngine、OJS/J-STAGE/中文期刊，以及 PMC、Figshare、ScienceBase、DiVA 等仓储与 Crossref 多出版商回退。不用于提取正文内联表格。
 ---
 
 # Journal Supplementary Data Downloader
 
 下载文章的独立补充文件（xlsx、csv、zip、docx、PDF、独立 HTML 附表等），保留原始文件，并按文章标题组织输出。正文内联 HTML 表格不属于本技能范围。
 
-## 选择入口
+## 第一步：安装 BrowserSkill 与运行依赖（运行技能前必做）
 
-- **单篇常规下载**：`scripts/journal_downloader.py`，使用 Requests + Scrapling StealthyFetcher 抓取文章并识别附件。
-- **高校、校园网或 Elsevier 多级下载**：`scripts/scansci_supp_downloader.py`，增加 Elsevier API/CDN、`scansci-pdf`（v1.21.0）已保存凭据、WebVPN（146 所高校 + 会话过期预检）、EasyConnect/aTrust SOCKS5 校园连接器、EZProxy、CARSI（12 家出版商含知网/万方/维普/SAGE/ASCE）与隧道熔断支持。
-- **需要网站现有登录态或应对高强度反爬**：两个入口在受阻/候选不完整时会自动探测已就绪的 BrowserSkill 或本地 Chrome CDP，最终回退至独立有头 Chrome；也可显式传入 `--bsk` / `--bsk-auto` / `--cdp`。阅读 [BrowserSkill 接入说明](references/browserskill.md) 了解配置、会话边界与故障诊断。
+在运行任何下载任务前，**必须先执行第一步**为当前电脑安装或校验 **BrowserSkill (`bsk`)** 依赖（自动兼容 **Windows** 与 **macOS** / Linux，已安装则自动跳过重装）：
 
-安装 Python 依赖及独立浏览器内核：
+```bash
+python scripts/browserskill_adapter.py install
+```
+
+- **Windows**：自动检测架构（x64 / ARM64），优先通过 PowerShell 执行官方 `install.ps1` 安装 `bsk.exe` 至 `%USERPROFILE%\.local\bin` 并配置用户 `PATH`；若 PowerShell 下载受阻则自动回退至 Python 下载 GitHub Releases `.zip` 并校验 SHA-256。
+- **macOS（Apple Silicon / Intel）与 Linux**：优先通过 `sh` 执行官方 `install.sh` 安装 `bsk` 至 `~/.local/bin`；若下载受阻则自动回退至 Python 下载 `.tar.gz` 并校验 SHA-256。
+- **诊断与扩展连接**：安装脚本会自动运行 `bsk --version`、`bsk doctor` 与状态检查（也可单独执行 `python scripts/browserskill_adapter.py status --json`）。若尚未连接浏览器扩展（`browser_connected: false`），请提示用户在 [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi) 或 [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg) 安装并启用 BrowserSkill 扩展后再运行；若用户暂不连接扩展或显式使用 `--no-bsk`，普通直连 / CDP / 独立有头浏览器流程仍可使用。
+
+同时确保 Python 依赖及独立浏览器内核已安装：
 
 ```bash
 pip install -r requirements.txt
 scrapling install
 ```
 
-BrowserSkill 是可选的外部运行时，单独安装 `bsk` 和浏览器扩展；安装本技能不会自动安装它们。未启用 BrowserSkill 时，普通下载流程仍可使用。
+## 选择入口
+
+- **单篇常规下载**：`scripts/journal_downloader.py`，使用 Requests + Scrapling StealthyFetcher 抓取文章并识别附件。
+- **高校、校园网或 Elsevier 多级下载**：`scripts/scansci_supp_downloader.py`，增加 Elsevier API/CDN、`scansci-pdf`（v1.21.0）已保存凭据、WebVPN（146 所高校 + 会话过期预检）、EasyConnect/aTrust SOCKS5 校园连接器、EZProxy、CARSI（12 家出版商含知网/万方/维普/SAGE/ASCE）与隧道熔断支持。
+- **需要网站现有登录态或应对高强度反爬**：两个入口在受阻/候选不完整时会自动探测已就绪的 BrowserSkill 或本地 Chrome CDP，最终回退至独立有头 Chrome；也可显式传入 `--bsk` / `--bsk-auto` / `--cdp`，或传 `--install-bsk` 在执行下载前先检查安装 `bsk`。阅读 [BrowserSkill 接入说明](references/browserskill.md) 了解配置、会话边界与故障诊断。
 
 ## 执行流程
 
-1. 接受 DOI 或文章 URL，按需求选择入口。可先用 `--list-only` 查看候选文件及其识别证据。
-2. 使用最终着陆页 URL 和页面 `<base>` 解析相对附件地址（并自动修正正文误写的裸 DOI 链接如 `http://10.5066/...`），不把出版商相对路径拼接到 `doi.org`。
-3. 检查候选数量与正文声明的附表/文件数（已过滤参考文献等噪声段落及整包压缩附件误报）。若被拦截、触发 SPA 空壳或结果不完整，自动按序升级至 OA 镜像（Unpaywall / OpenAlex）、`Tier 3-Auto` 浏览器接管、Crossref 多出版商备用站点回退（`[chooser-alt]`）与仓储子页面递归扩展（`RepoBrowserSession` 复用单浏览器会话解析 Figshare / ScienceBase / DiVA）。
-4. 下载后结合魔数重命名（修正无后缀或 `.bin` 误命名）、ISO-8859-1 中文文件名修复及文件内容/错误页签名校验，微小但有效的 CSV 也应保留；不把登录页、WAF 挑战壳或 HTTP 错误页当成附件。
-5. 汇报已下载数量、输出路径及剩余缺漏。没有发现附件不等于文章没有附件，出现认证/验证页时说明实际阻塞原因。
+1. **运行前安装 BrowserSkill 依赖（第一步）**：运行 `python scripts/browserskill_adapter.py install`（兼容 Windows 与 macOS）为当前电脑安装并校验 `bsk` CLI，并查看 `python scripts/browserskill_adapter.py status --json`；若未连接扩展，提示用户安装启用 Chrome/Edge 扩展。
+2. 接受 DOI 或文章 URL，按需求选择入口。可先用 `--list-only` 查看候选文件及其识别证据。
+3. 使用最终着陆页 URL 和页面 `<base>` 解析相对附件地址（并自动修正正文误写的裸 DOI 链接如 `http://10.5066/...`），不把出版商相对路径拼接到 `doi.org`。
+4. 检查候选数量与正文声明的附表/文件数（已过滤参考文献等噪声段落及整包压缩附件误报）。若被拦截、触发 SPA 空壳或结果不完整，自动按序升级至 OA 镜像（Unpaywall / OpenAlex）、`Tier 3-Auto` 浏览器接管、Crossref 多出版商备用站点回退（`[chooser-alt]`）与仓储子页面递归扩展（`RepoBrowserSession` 复用单浏览器会话解析 Figshare / ScienceBase / DiVA）。
+5. 下载后结合魔数重命名（修正无后缀或 `.bin` 误命名）、ISO-8859-1 中文文件名修复及文件内容/错误页签名校验，微小但有效的 CSV 也应保留；不把登录页、WAF 挑战壳或 HTTP 错误页当成附件。
+6. 汇报已下载数量、输出路径及剩余缺漏。没有发现附件不等于文章没有附件，出现认证/验证页时说明实际阻塞原因。
 
 ```bash
 # 查看候选与匹配证据
@@ -52,7 +63,8 @@ python scripts/journal_downloader.py "<doi_or_url>" --bsk-browser "<browser-id>"
 
 ## BrowserSkill 的选择与生命周期
 
-- 默认优先走常规直连/静态与轻量抓取，仅在 `Tier 3-Auto` 触发且检测到已连接的 `bsk` daemon 时自动按需兜底（不自动启动未运行的服务）；`--bsk` 优先用于文章页面，`--bsk-auto` 显式启用按需恢复，`--no-bsk` 显式禁用。
+- 运行前第一步先通过 `python scripts/browserskill_adapter.py install`（或在首次调用下载器时附加 `--install-bsk`）确认本机已安装 `bsk`；它兼容 Windows 与 macOS，且已安装时幂等跳过重装。
+- 默认优先走常规直连/静态与轻量抓取，仅在 `Tier 3-Auto` 触发且检测到已连接的 `bsk` daemon 时自动按需兜底（不自动启动未运行的服务）；`--bsk` 优先用于文章页面，`--bsk-auto` 显式启用按需恢复，`--no-bsk` 显式禁用（不能与 `--install-bsk` 合用）。
 - 单独指定 `--bsk-browser` 或 `--bsk-tab` 会启用 BrowserSkill；与 `--bsk-auto` 合用时保留按需模式。它们不能与 `--no-bsk` 合用。
 - 每次下载按需创建一个会话，页面读取、补查和附件下载共用。API/CDN 足以完成且不需浏览器补查时，不创建会话。
 - 用户标签页借用后保留到本次任务结束，成功、提前返回、异常和键盘中断均执行归还与会话清理。不要在附件下载前手动归还。
@@ -67,6 +79,7 @@ python scripts/journal_downloader.py "<doi_or_url>" --bsk-browser "<browser-id>"
 | 参数 | 用途 |
 |---|---|
 | `-o`, `--output-dir` | 输出目录，默认 `./journal_downloads` |
+| `--install-bsk` | 在执行下载前先为当前电脑检查/安装 BrowserSkill (`bsk`) 依赖（兼容 Windows/macOS） |
 | `--list-only` | 只列出候选与诊断，不下载附件 |
 | `--headful` | 从初始页面抓取即显示独立抓取浏览器，便于排查 |
 | `--cdp` / `--cdp-url` | 显式接入已经开放调试端口的 Chromium 浏览器 |
