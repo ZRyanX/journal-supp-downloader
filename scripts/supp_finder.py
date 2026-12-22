@@ -6138,6 +6138,10 @@ class RepoBrowserSession:
         kwargs = {
             "headless": not self.headful,
             "network_idle": False,
+            # Scrapling 0.5.4 defaults load_dom=False
+            # (domcontentloaded only); pin True so late-injected
+            # supplementary links are not silently missed.
+            "load_dom": True,
             "solve_cloudflare": True,
             "timeout": 25000,
             "retries": 1,

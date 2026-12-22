@@ -1949,6 +1949,11 @@ def download_file(cand_or_url, output_dir, session=None, cookies=None, bsk_sessi
                 "headless": not headful,
                 "solve_cloudflare": True,
                 "network_idle": False,
+                # Scrapling 0.5.4 defaults load_dom=False
+                # (domcontentloaded only); pin True so
+                # late-injected supplementary links are not
+                # silently missed.
+                "load_dom": True,
                 "timeout": timeout_ms,
             }
             if real_chrome:
@@ -2405,6 +2410,10 @@ def fetch_page_html(
             "headless": not headful,
             "solve_cloudflare": True,
             "network_idle": False,
+            # Scrapling 0.5.4 defaults load_dom=False
+            # (domcontentloaded only); pin True so late-injected
+            # supplementary links are not silently missed.
+            "load_dom": True,
             "timeout": _attempt_ms,
             "retries": 1,
             "page_action": expand_page_accordions_action,
