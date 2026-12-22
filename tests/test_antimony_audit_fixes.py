@@ -21,6 +21,26 @@ import scansci_supp_downloader as ssd
 import supp_finder as sf
 
 
+def _require_markitdown():
+    """Skip unless the optional conversion deps are installed.
+
+    markitdown is optional (requirements-conversion.txt) and the
+    converter degrades gracefully without it, so these tests must
+    skip rather than fail. The [xlsx] extra (pandas) is required
+    too: a bare markitdown install imports fine but cannot
+    convert xlsx.
+    """
+    if not mdc.is_markitdown_available():
+        pytest.skip(
+            "markitdown not installed (optional: requirements-conversion.txt)"
+        )
+    pytest.importorskip(
+        "pandas",
+        reason="markitdown[xlsx] extra not installed "
+        "(requirements-conversion.txt)",
+    )
+
+
 # ── Group 1: Page-level & download-validation false positives ────────────────
 
 def test_is_blocked_page_ignores_script_turnstile_and_navbar_institutional_login():
@@ -288,6 +308,7 @@ def test_markitdown_ignores_candidate_json_unwraps_preview_and_flattens_excel(tm
     assert not mdc.is_convertible_file("supplementary_candidates.json")
     assert not mdc.is_convertible_file("supplementary_candidates.partial.json")
 
+    _require_markitdown()
     openpyxl = pytest.importorskip("openpyxl")
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -564,6 +585,7 @@ def test_scansci_doi_url_not_clobbered_to_none_and_migrated_tier0_counted_in_evi
 
 
 def test_markitdown_does_not_swallow_text_first_data_row_into_header(tmp_path):
+    _require_markitdown()
     openpyxl = pytest.importorskip("openpyxl")
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -802,6 +824,7 @@ def test_stealthy_fetch_bounded_preserves_sub60s_timeout_with_solve_cloudflare(m
 
 
 def test_markitdown_xls_and_zip_flatten_multirow_headers(tmp_path, monkeypatch):
+    _require_markitdown()
     openpyxl = pytest.importorskip("openpyxl")
     wb = openpyxl.Workbook()
     ws = wb.active

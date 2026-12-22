@@ -467,6 +467,11 @@ def download_file(
                     "headless": not headful,
                     "solve_cloudflare": True,
                     "network_idle": False,
+                    # Scrapling 0.5.4 defaults load_dom=False
+                    # (domcontentloaded only); pin True so
+                    # late-injected supplementary links are not
+                    # silently missed.
+                    "load_dom": True,
                     "timeout": timeout_ms,
                 }
                 if real_chrome:
@@ -924,6 +929,11 @@ def run_download(args, bsk_runtime):
         "hide_canvas": True,
         "real_chrome": args.real_chrome,
         "network_idle": False,
+        # Scrapling 0.5.4 defaults load_dom=False (domcontentloaded
+        # only); pin True so late-injected supplementary links are
+        # not silently missed. Extra waiting is bounded by
+        # stealthy_fetch_bounded's wait-state clamps.
+        "load_dom": True,
         # P1 H-1: the page fetch is a browser goto too -- cap it at the
         # goto timeout (30s by default) instead of --timeout (60s), so
         # step [1/3] alone cannot eat the phase budget (round 3 #1).
