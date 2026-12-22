@@ -440,7 +440,10 @@ def test_scansci_alternate_chooser_fallback_when_primary_has_zero_cands(monkeypa
 
     def _fake_fetch_page_html(url, session, play_cookies, headful, **kwargs):
         fetched_urls.append(url)
-        if "doi.org" in url:
+        # resolve_doi_url unwraps the Crossref chooser itself, so the
+        # article fetch lands on the chooser URL directly (the mock
+        # above returns it); key on that, not on doi.org.
+        if "chooser.crossref.org" in url:
             return chooser_html, 200, "https://chooser.crossref.org/?doi=10.1144/geochem2024-031"
         if "lyellcollection.org" in url:
             return lyell_paywall_html, 200, lyell_url
