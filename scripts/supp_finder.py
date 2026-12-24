@@ -7191,6 +7191,7 @@ _LOCAL_ENV_TO_CONFIG_KEY = {
     "ELSEVIER_API_KEY": "elsevier_api_key",
     "IS_CAMPUS_NETWORK": "is_campus_network",
     "ELSEVIER_INSTTOKEN": "elsevier_insttoken",
+    "SPRINGER_API_KEY": "springer_api_key",
     "UNPAYWALL_EMAIL": "unpaywall_email",
     "CROSSREF_EMAIL": "crossref_email",
     "OPENALEX_API_KEY": "openalex_api_key",

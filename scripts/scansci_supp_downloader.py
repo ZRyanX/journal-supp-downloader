@@ -183,6 +183,11 @@ from oa_resolver import (
     extract_doi,
     extract_doi_from_html,
 )
+from springer_tdm import (
+    discover_springer_tdm,
+    extract_springer_1007_doi,
+    format_springer_tdm_status_message,
+)
 from markitdown_converter import convert_directory_supplements, is_markitdown_available
 
 # Try importing scrapling
@@ -1355,6 +1360,212 @@ def try_elsevier_api_campus(doi, pii, output_dir, config):
     else:
         print(f"  [Tier A] No files downloaded.")
     return found_files, detected_mmcs
+
+
+# ── Tier A (Springer): Springer Nature Full Text API (TDM) for 10.1007 ───────
+
+def try_springer_tdm_api(doi_or_url, config, proxy=None, deadline=None):
+    """Query Springer Nature Full Text API (TDM) JATS XML for a 10.1007 DOI.
+
+    Returns a SpringerTDMResult when a key and 10.1007 DOI are present, or None
+    when skipped (missing key or non-10.1007 target).
+    """
+    api_key = str((config or {}).get("springer_api_key") or "").strip()
+    if not api_key:
+        return None
+    springer_doi = extract_springer_1007_doi(doi_or_url)
+    if not springer_doi:
+        return None
+
+    effective_proxy = proxy or resolve_scansci_proxy(config, cli_proxy=(config or {}).get("_cli_proxy"))
+    req_timeout = 30.0
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        req_timeout = max(3.0, min(30.0, rem))
+
+    print(f"\n[Tier A: Springer TDM] Full Text API (JATS XML) for {springer_doi} ...")
+    res = discover_springer_tdm(
+        springer_doi,
+        api_key=api_key,
+        proxy=effective_proxy,
+        timeout=req_timeout,
+        source_url=str(doi_or_url or ""),
+    )
+    if not res.ok:
+        print(f"  [Tier A: Springer TDM] {res.detail or format_springer_tdm_status_message(res)}")
+        return res
+
+    if res.doi:
+        config["_last_api_doi"] = res.doi
+    if res.title:
+        config["_last_api_title"] = res.title
+
+    if res.candidates:
+        expanded = expand_repository_candidates(res.candidates, proxy=effective_proxy, browser_fetch=None)
+        res.candidates = sort_candidates_by_priority(dedupe_candidates(expanded))
+
+    print(
+        f"  [Tier A: Springer TDM] Retrieved JATS XML in {res.elapsed_seconds:.1f}s "
+        f"via {res.endpoint} ({len(res.candidates)} candidate(s))."
+    )
+    return res
+
+
+def download_springer_tdm_candidates(candidates, output_dir, proxy=None, deadline=None):
+    """Download Springer TDM candidates directly over HTTP/CDN without launching a browser.
+
+    Supports automatic alternate CDN prefix fallback (art%3A <-> chp%3A) and WAF mirror
+    routes (for repository candidates expanded from XML), with H9 temp-file staging and
+    full content validation.
+
+    Returns (downloaded_paths, succeeded_candidates, failed_candidates).
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    manifest = load_download_manifest(output_dir)
+    dl_session = configure_session_direct(requests.Session(), proxy=proxy)
+    dl_session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+    })
+
+    downloaded_paths = []
+    succeeded = []
+    failed = []
+    t0 = time.time()
+
+    try:
+        for cand in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                failed.append(cand)
+                continue
+
+            url = cand.url
+            suggested_fname = cand.filename or extract_filename_from_url(url)
+            fname = sanitize_filename(suggested_fname)
+            fname = disambiguate_target_filename(output_dir, fname, url, manifest)
+            filepath = os.path.join(output_dir, fname)
+            cand_table_ids = sorted(getattr(cand, "covered_table_ids", ()) or ())
+
+            # Resume check (exact URL or normalized URL already valid in manifest)
+            if os.path.exists(filepath) and manifest_entry_url(manifest.get(fname)) == url:
+                is_val, reason = validate_downloaded_file(filepath)
+                if is_val:
+                    print(f"  [SKIP] {fname} (already exists)")
+                    downloaded_paths.append(filepath)
+                    succeeded.append(cand)
+                    continue
+                remove_invalid_existing_download(filepath, manifest, reason)
+
+            routes = [(url, proxy)]
+            alt_cdn = (cand.extra_info or {}).get("alt_cdn_url")
+            if alt_cdn and alt_cdn != url:
+                routes.append((alt_cdn, proxy))
+            for r_url, r_px in iter_download_fallback_routes(url, proxy=proxy):
+                if all(existing_u != r_url for existing_u, _ in routes):
+                    routes.append((r_url, r_px))
+
+            print(f"  [TDM→CDN] {fname} ...", end=" ", flush=True)
+            ok_path = None
+            last_reason = ""
+
+            for attempt_url, attempt_proxy in routes:
+                if deadline is not None and time.monotonic() >= deadline:
+                    last_reason = "phase deadline reached"
+                    break
+                tmp_path = None
+                try:
+                    req_tmo = 60.0
+                    if deadline is not None:
+                        req_tmo = max(2.0, min(60.0, deadline - time.monotonic()))
+                    req_kw = {"timeout": req_tmo, "stream": True}
+                    if cand.source_url:
+                        req_kw["headers"] = {"Referer": cand.source_url}
+                    if attempt_proxy and attempt_proxy != proxy:
+                        req_kw["proxies"] = {"http": attempt_proxy, "https": attempt_proxy}
+                    dl_resp = dl_session.get(attempt_url, **req_kw)
+                    if dl_resp.status_code != 200:
+                        last_reason = f"HTTP {dl_resp.status_code}"
+                        continue
+
+                    hdr = {k.lower(): v for k, v in (dl_resp.headers or {}).items()}
+                    cd_name = extract_filename_from_content_disposition(hdr.get("content-disposition", ""))
+                    target_fname = fname
+                    target_path = filepath
+                    if cd_name:
+                        target_fname = disambiguate_target_filename(
+                            output_dir, sanitize_filename(cd_name), attempt_url, manifest
+                        )
+                        target_path = os.path.join(output_dir, target_fname)
+
+                    first_chunk = b""
+                    tmp_path = temp_path_for(target_path)
+                    with open(tmp_path, "wb") as f:
+                        for chunk in dl_resp.iter_content(chunk_size=8192):
+                            if chunk:
+                                if not first_chunk:
+                                    first_chunk = chunk
+                                f.write(chunk)
+
+                    if "." not in target_fname or target_fname.endswith(".bin"):
+                        inferred = infer_file_extension(first_chunk, hdr.get("content-type", ""))
+                        if inferred:
+                            base = target_fname[:-4] if target_fname.endswith(".bin") else target_fname
+                            target_fname = disambiguate_target_filename(
+                                output_dir, f"{base}{inferred}", attempt_url, manifest
+                            )
+                            target_path = os.path.join(output_dir, target_fname)
+                            new_tmp = temp_path_for(target_path)
+                            os.replace(tmp_path, new_tmp)
+                            tmp_path = new_tmp
+
+                    is_val, reason = validate_downloaded_file(
+                        tmp_path,
+                        response_status=dl_resp.status_code,
+                        headers=dl_resp.headers,
+                    )
+                    if is_val:
+                        commit_temp_file(tmp_path, target_path)
+                        tmp_path = None
+                        actual_size = os.path.getsize(target_path)
+                        print(f"OK ({actual_size / 1024:.1f} KB) → {target_fname}")
+                        record_manifest_entry(
+                            manifest,
+                            target_fname,
+                            attempt_url,
+                            source_url=cand.source_url or "",
+                            table_ids=cand_table_ids,
+                        )
+                        save_download_manifest(output_dir, manifest)
+                        ok_path = target_path
+                        break
+                    last_reason = f"validation: {reason}"
+                except Exception as exc:
+                    last_reason = single_line(exc)
+                finally:
+                    discard_temp_file(tmp_path)
+
+            if ok_path:
+                downloaded_paths.append(ok_path)
+                succeeded.append(cand)
+            else:
+                print(f"FAIL ({single_line(last_reason or 'download failed')})")
+                failed.append(cand)
+    finally:
+        try:
+            dl_session.close()
+        except Exception:
+            pass
+
+    elapsed = time.time() - t0
+    if downloaded_paths:
+        print(
+            f"  [Tier A: Springer TDM] ✓ {len(downloaded_paths)}/{len(candidates)} "
+            f"file(s) downloaded in {elapsed:.1f}s (TDM API + CDN, no browser)."
+        )
+    return downloaded_paths, succeeded, failed
 
 
 # ── Tier 0: Elsevier CDN Brute-Force ────────────────────────────────────────
@@ -2952,7 +3163,7 @@ def main():
     parser.add_argument("-o", "--output-dir", default="./journal_downloads", help="Output directory")
     parser.add_argument("--no-vpn", action="store_true", help="Disable WebVPN proxying")
     parser.add_argument("--no-cookies", action="store_true", help="Disable scansci-pdf cookies injection")
-    parser.add_argument("--no-api", action="store_true", help="Skip Elsevier API campus-IP tier")
+    parser.add_argument("--no-api", action="store_true", help="Skip publisher Full Text API fast tiers (Elsevier API / Springer TDM API)")
     parser.add_argument("--headful", action="store_true", help="Show browser window during scraping")
     parser.add_argument("--skip-cdn", action="store_true", help="Skip CDN brute-force (Tier 0)")
     parser.add_argument("--max-mmc", type=int, default=25, help="Max mmc number to scan in CDN brute-force (default: 25)")
@@ -3092,6 +3303,8 @@ def _run_download_impl(args, bsk_runtime):
         config["is_campus_network"] = val in ("1", "true", "yes", "y")
     if os.environ.get("ELSEVIER_INSTTOKEN"):
         config["elsevier_insttoken"] = os.environ["ELSEVIER_INSTTOKEN"].strip()
+    if os.environ.get("SPRINGER_API_KEY"):
+        config["springer_api_key"] = os.environ["SPRINGER_API_KEY"].strip()
     if os.environ.get("CROSSREF_EMAIL"):
         config["crossref_email"] = os.environ["CROSSREF_EMAIL"].strip()
     if os.environ.get("UNPAYWALL_EMAIL"):
@@ -3131,7 +3344,7 @@ def _run_download_impl(args, bsk_runtime):
     if ws_cdp_url:
         print(f"  [CDP] Live browser session active: {ws_cdp_url}")
 
-    # ── Step 1: Resolve DOI / URL ─────────────────────────────────────────
+    # ── Step 1: Resolve DOI / URL (with Springer TDM 10.1007 fast lane) ───
     doi = args.url_or_doi
     if HAS_SCANSCI and isinstance(doi, str):
         try:
@@ -3152,9 +3365,121 @@ def _run_download_impl(args, bsk_runtime):
                     doi = _norm_part
         except Exception:
             pass
-    url = resolve_doi_url(doi)
-    url = normalize_url(url)
-    print(f"  Normalized:  {url}")
+
+    article_dir = os.path.join(args.output_dir, "supplements")
+    api_files = []
+    tdm_res = None
+    tdm_attempted = False
+    tdm_seed_candidates = []
+
+    _doi_lower = str(doi or "").strip().lower()
+    _is_explicit_non_springer_url = (
+        _doi_lower.startswith(("http://", "https://"))
+        and "doi.org" not in _doi_lower
+        and "springer.com" not in _doi_lower
+    )
+    _pre_springer_doi = extract_springer_1007_doi(doi)
+    if (
+        _pre_springer_doi
+        and not args.no_api
+        and config.get("springer_api_key")
+        and not _is_explicit_non_springer_url
+    ):
+        tdm_attempted = True
+        tdm_res = try_springer_tdm_api(doi, config, proxy=proxy, deadline=phase_deadline)
+
+    if tdm_res is not None and tdm_res.ok:
+        url = (
+            normalize_url(doi)
+            if (_doi_lower.startswith(("http://", "https://")) and "doi.org" not in _doi_lower)
+            else tdm_res.canonical_url
+        )
+        print(f"  Canonical:   {url}")
+    else:
+        url = resolve_doi_url(doi)
+        url = normalize_url(url)
+        print(f"  Normalized:  {url}")
+        if not tdm_attempted and not args.no_api and config.get("springer_api_key"):
+            _post_springer_doi = extract_springer_1007_doi(url)
+            if _post_springer_doi:
+                tdm_attempted = True
+                tdm_res = try_springer_tdm_api(_post_springer_doi, config, proxy=proxy, deadline=phase_deadline)
+
+    # ── Step 1b: Tier A (Springer TDM) fast path — skip browser when complete
+    if tdm_res is not None and tdm_res.ok:
+        if tdm_res.title and not is_placeholder_or_blocked_title(tdm_res.title):
+            article_dir = os.path.join(args.output_dir, tdm_res.title)
+        tdm_evidence = DiscoveryEvidence()
+        tdm_evidence.observe(
+            "springer_tdm",
+            tdm_res.synthetic_html,
+            tdm_res.canonical_url,
+            article_text=tdm_res.declaration_text,
+        )
+        tdm_inc, tdm_inc_reason = tdm_evidence.check(tdm_res.candidates)
+
+        if tdm_res.candidates and not tdm_inc and tdm_res.unresolved_supp_elements == 0:
+            print(f"  Title:       {tdm_res.title or 'supplements'}")
+            print(f"  Folder:      {article_dir}")
+            print(f"  Found {len(tdm_res.candidates)} supplementary file(s) via Springer TDM API:")
+            for i, cand in enumerate(tdm_res.candidates, 1):
+                print(f"    [{i}] {cand.filename}")
+                print(f"        URL:     {cand.url}")
+                if cand.link_text:
+                    print(f"        Text:    {cand.link_text}")
+                print(f"        Section: {cand.section} | Rule: {cand.match_rule}")
+            if tdm_evidence.describe():
+                print(f"  [Info] {tdm_evidence.describe()}")
+            if args.list_only:
+                print("  [Tier A: Springer TDM] Discovery complete without browser.")
+                return
+
+            tdm_paths, tdm_ok_cands, tdm_failed_cands = download_springer_tdm_candidates(
+                tdm_res.candidates, article_dir, proxy=proxy, deadline=phase_deadline
+            )
+            if tdm_paths:
+                api_files.extend(tdm_paths)
+            if not tdm_failed_cands and len(tdm_ok_cands) == len(tdm_res.candidates):
+                print(
+                    f"\n✓ Done: {len(tdm_ok_cands)}/{len(tdm_res.candidates)} "
+                    f"files downloaded to {os.path.abspath(article_dir)}"
+                )
+                if getattr(args, "convert_markdown", False):
+                    print("\n  [Post-Processing] Converting downloaded supplements to Markdown via Microsoft MarkItDown...")
+                    converted = convert_directory_supplements(article_dir)
+                    print(f"  Converted {len(converted)} file(s) to Markdown sidecars.")
+                return
+            print(
+                f"  [Tier A: Springer TDM] {len(tdm_failed_cands)} file(s) need fallback recovery; "
+                f"preserving {len(tdm_paths)} file(s) and continuing to Tier 1/2 / OA..."
+            )
+            tdm_seed_candidates = list(tdm_res.candidates)
+        elif (
+            not tdm_res.candidates
+            and not tdm_res.mentions_supplements
+            and tdm_res.unresolved_supp_elements == 0
+            and not args.headful
+            and not args.oa
+            and not getattr(args, "browserskill", False)
+            and not args.cdp
+            and not args.cdp_url
+        ):
+            print(f"  Title:       {tdm_res.title or 'supplements'}")
+            print("  [Tier A: Springer TDM] Full-text JATS XML contains no linked or mentioned supplementary material; skipping browser.")
+            print("  No supplementary links found in Springer TDM full-text XML.")
+            return
+        else:
+            if tdm_res.candidates:
+                print(
+                    f"  [Tier A: Springer TDM] Partial discovery ({len(tdm_res.candidates)} candidate(s); "
+                    f"{tdm_inc_reason or 'unresolved supplement elements'}); continuing to Tier 1/2 / OA..."
+                )
+            else:
+                print(
+                    "  [Tier A: Springer TDM] Full-text XML mentions supplementary material without direct links; "
+                    "continuing to Tier 1/2 / OA..."
+                )
+            tdm_seed_candidates = list(tdm_res.candidates)
 
     # Extract PII for Elsevier CDN (before WebVPN / EZProxy transformation)
     pii = extract_pii_from_url(url) or extract_pii_from_url(doi)
@@ -3189,9 +3514,6 @@ def _run_download_impl(args, bsk_runtime):
         print(f"  Elsevier PII: {pii}")
 
     # ── Step 2: Tier A — Elsevier API Campus-IP (fastest if on campus) ────
-    article_dir = os.path.join(args.output_dir, "supplements")
-
-    api_files = []
     known_mmcs = set()
     is_elsevier_target = (
         "10.1016" in str(doi)
@@ -3313,6 +3635,14 @@ def _run_download_impl(args, bsk_runtime):
         print(f"  Base URL:  {effective_base}")
 
     article_dirname = extract_article_title(html_content, default="supplements")
+    if (
+        is_placeholder_or_blocked_title(article_dirname)
+        and tdm_res is not None
+        and tdm_res.ok
+        and tdm_res.title
+        and not is_placeholder_or_blocked_title(tdm_res.title)
+    ):
+        article_dirname = tdm_res.title
     target_dir = os.path.join(args.output_dir, article_dirname)
     article_dir = migrate_or_merge_article_dir(article_dir, target_dir) if os.path.exists(article_dir) else target_dir
     print(f"  Title:     {article_dirname}")
@@ -3403,6 +3733,18 @@ def _run_download_impl(args, bsk_runtime):
             diag.candidates = candidates
             diag.needs_browser = False
     evidence = DiscoveryEvidence()
+    if tdm_res is not None and tdm_res.ok:
+        if tdm_res.title and is_placeholder_or_blocked_title(article_dirname):
+            _refresh_dir_from_html_or_title(raw_title=tdm_res.title)
+        evidence.observe(
+            "springer_tdm",
+            tdm_res.synthetic_html,
+            tdm_res.canonical_url,
+            article_text=tdm_res.declaration_text,
+        )
+    if tdm_seed_candidates:
+        candidates, _tdm_added = merge_seed_candidates(candidates, tdm_seed_candidates)
+        diag.candidates = candidates
     evidence.observe(
         "publisher",
         html_content,
@@ -4035,7 +4377,12 @@ def _run_download_impl(args, bsk_runtime):
         if res:
             return res
         if time.monotonic() < phase_deadline:
-            for route_url, route_px in iter_download_fallback_routes(cand.url, proxy=proxy):
+            fallback_routes = []
+            alt_cdn = (getattr(cand, "extra_info", None) or {}).get("alt_cdn_url")
+            if alt_cdn and alt_cdn != cand.url:
+                fallback_routes.append((alt_cdn, proxy))
+            fallback_routes.extend(iter_download_fallback_routes(cand.url, proxy=proxy))
+            for route_url, route_px in fallback_routes:
                 alt_res = download_file(
                     clone_candidate_with_url(cand, route_url),
                     article_dir,

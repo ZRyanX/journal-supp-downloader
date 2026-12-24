@@ -143,6 +143,11 @@ from repository_resolver import (
     iter_download_fallback_routes,
 )
 from oa_resolver import resolve_oa_info, is_doi, extract_doi, extract_doi_from_html
+from springer_tdm import (
+    discover_springer_tdm,
+    extract_springer_1007_doi,
+    format_springer_tdm_status_message,
+)
 from markitdown_converter import convert_directory_supplements, is_markitdown_available
 
 
@@ -821,6 +826,10 @@ def main():
         help="Disable automatic Open Access repository mirror query and penetration"
     )
     parser.add_argument(
+        "--no-api", action="store_true",
+        help="Disable publisher Full Text API fast path (e.g. Springer TDM API for 10.1007 DOIs)"
+    )
+    parser.add_argument(
         "--convert-markdown", "--markitdown", dest="convert_markdown", action="store_true",
         help="Convert downloaded supplementary documents (.docx, .xlsx, .pdf) to Markdown via Microsoft MarkItDown"
     )
@@ -961,6 +970,86 @@ def run_download(args, bsk_runtime):
         fetch_kwargs["cookies"] = normalize_playwright_cookies(cookies, default_url=fetch_url)
 
     page = None
+    tdm_res = None
+    tdm_seed_candidates = []
+    tdm_complete_hit = False
+    tdm_confirmed_empty = False
+
+    # Tier A (Springer TDM): 10.1007 Full Text API (JATS XML) fast lane without browser
+    _springer_doi = extract_springer_1007_doi(input_target)
+    _springer_api_key = str(os.environ.get("SPRINGER_API_KEY") or local_cfg.get("springer_api_key") or "").strip()
+    if (
+        _springer_doi
+        and _springer_api_key
+        and not getattr(args, "no_api", False)
+        and not getattr(args, "browserskill", False)
+        and not args.cdp
+        and not args.cdp_url
+        and not args.wait_selector
+        and not _phase_expired()
+    ):
+        print(f"  [Tier A: Springer TDM] Querying Full Text API (JATS XML) for {_springer_doi} ...")
+        tdm_res = discover_springer_tdm(
+            _springer_doi,
+            api_key=_springer_api_key,
+            proxy=args.proxy,
+            timeout=min(30.0, max(3.0, _phase_remaining())),
+            source_url=input_target,
+        )
+        if tdm_res.ok:
+            if tdm_res.candidates:
+                _tdm_expanded = expand_repository_candidates(
+                    tdm_res.candidates, proxy=args.proxy, browser_fetch=None
+                )
+                tdm_res.candidates = sort_candidates_by_priority(dedupe_candidates(_tdm_expanded))
+            _tdm_ev = DiscoveryEvidence()
+            _tdm_ev.observe(
+                "springer_tdm",
+                tdm_res.synthetic_html,
+                tdm_res.canonical_url,
+                article_text=tdm_res.declaration_text,
+            )
+            _tdm_inc, _tdm_inc_reason = _tdm_ev.check(tdm_res.candidates)
+            if tdm_res.candidates and not _tdm_inc and tdm_res.unresolved_supp_elements == 0:
+                tdm_complete_hit = True
+                tdm_seed_candidates = list(tdm_res.candidates)
+                page = type("SpringerTDMPage", (), {
+                    "html_content": tdm_res.synthetic_html,
+                    "text": tdm_res.synthetic_html,
+                    "url": tdm_res.canonical_url,
+                    "status": 200,
+                })()
+                print(
+                    f"  [Tier A: Springer TDM] Retrieved JATS XML in {tdm_res.elapsed_seconds:.1f}s "
+                    f"via {tdm_res.endpoint} ({len(tdm_seed_candidates)} candidate(s), skipping browser)."
+                )
+            elif (
+                not tdm_res.candidates
+                and not tdm_res.mentions_supplements
+                and tdm_res.unresolved_supp_elements == 0
+                and not args.headful
+                and not args.oa
+            ):
+                tdm_confirmed_empty = True
+                page = type("SpringerTDMPage", (), {
+                    "html_content": tdm_res.synthetic_html,
+                    "text": tdm_res.synthetic_html,
+                    "url": tdm_res.canonical_url,
+                    "status": 200,
+                })()
+                print(
+                    f"  [Tier A: Springer TDM] Retrieved JATS XML in {tdm_res.elapsed_seconds:.1f}s "
+                    f"via {tdm_res.endpoint} (no supplements linked or mentioned; skipping browser)."
+                )
+            else:
+                tdm_seed_candidates = list(tdm_res.candidates)
+                print(
+                    f"  [Tier A: Springer TDM] Partial JATS XML result ({len(tdm_seed_candidates)} candidate(s)"
+                    f"{'; ' + _tdm_inc_reason if _tdm_inc_reason else ''}); continuing with page/OA discovery..."
+                )
+        else:
+            print(f"  [Tier A: Springer TDM] {tdm_res.detail or format_springer_tdm_status_message(tdm_res)}")
+
     # Primary BrowserSkill check if requested via --bsk / --browserskill
     # P1 C: no load starts once the phase deadline has passed (here
     # vacuous -- the phase just started -- but the check belongs on
@@ -1355,8 +1444,19 @@ def run_download(args, bsk_runtime):
                 timed_out=_phase_expired())
         return fresh
 
+    if tdm_confirmed_empty:
+        _persist(finalize_candidates, article_dir, [], sources_completed=["springer_tdm"])
+        print("  No supplementary data links found in Springer TDM full-text XML.")
+        return
+
     diag = find_all_candidates(html_content, effective_base, original_url=args.url)
     candidates = diag.candidates
+    if tdm_seed_candidates:
+        _seen_tdm = {c.url for c in candidates}
+        candidates = list(tdm_seed_candidates) + [c for c in candidates if c.url not in _seen_tdm]
+        diag.candidates = candidates
+        if tdm_complete_hit:
+            diag.needs_browser = False
     if (
         not candidates or any(c.extra_info.get("sciengine_attachment") for c in candidates)
     ):
@@ -1413,16 +1513,26 @@ def run_download(args, bsk_runtime):
             diag.candidates = candidates
             diag.needs_browser = False
     evidence = DiscoveryEvidence()
-    evidence.observe(
-        "publisher",
-        html_content,
-        effective_base,
-        soup=getattr(diag, "_soup", None),
-        article_text=getattr(diag, "_article_text", None),
-    )
+    if tdm_res is not None and tdm_res.ok:
+        if tdm_res.title:
+            _refresh_title_and_dir_from_html_or_str(tdm_res.title, is_raw_title=True)
+        evidence.observe(
+            "springer_tdm",
+            tdm_res.synthetic_html,
+            tdm_res.canonical_url,
+            article_text=tdm_res.declaration_text,
+        )
+    if not tdm_complete_hit:
+        evidence.observe(
+            "publisher",
+            html_content,
+            effective_base,
+            soup=getattr(diag, "_soup", None),
+            article_text=getattr(diag, "_article_text", None),
+        )
     # P1-CE: stream the publisher candidates now -- do not wait for the
     # retries / mirrors below, which may never finish inside the budget.
-    _stream(candidates, "publisher")
+    _stream(candidates, "springer_tdm" if tdm_complete_hit else "publisher")
 
     # H3: force a browser render when the static page shows dynamic
     # signals (diag.needs_browser) but the candidate set is empty or the
@@ -1958,7 +2068,12 @@ def run_download(args, bsk_runtime):
         if res:
             return res
         if dl_deadline is None or time.monotonic() < dl_deadline:
-            for route_url, route_px in iter_download_fallback_routes(cand.url, proxy=args.proxy):
+            fallback_routes = []
+            alt_cdn = (getattr(cand, "extra_info", None) or {}).get("alt_cdn_url")
+            if alt_cdn and alt_cdn != cand.url:
+                fallback_routes.append((alt_cdn, args.proxy))
+            fallback_routes.extend(iter_download_fallback_routes(cand.url, proxy=args.proxy))
+            for route_url, route_px in fallback_routes:
                 alt_res = download_file(
                     clone_candidate_with_url(cand, route_url),
                     article_dir,

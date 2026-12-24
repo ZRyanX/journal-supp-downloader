@@ -30,7 +30,7 @@
 ## 核心能力
 
 * **多级下载策略 (Multi-Tier + Tier 3-Auto)**：
-  - **Tier A**：Elsevier API 检索（极速，需 API 密钥与机构网络）。
+  - **Tier A**：API 极速通道 — 覆盖 **Elsevier API**（`10.1016/`，需 API Key 与机构网络/InstToken）与 **Springer Nature Full Text API (TDM)**（`10.1007/`，参考 `scansci-pdf` TDM 通道，通过 `api.springernature.com/xmldata/jats` 获取 JATS/BITS 全文 XML 并直连 `static-content.springer.com` 下载 ESM 附件，**无需启动浏览器**，1–2 秒完成发现）。
   - **Tier 0**：Elsevier CDN 直链探测（无需 API 认证，快速探测 `mmc*.xlsx/pdf/zip`）。
   - **Tier 1**：静态页面与 `Requests` 会话提取（带 Cookie 与直连重试；自动修复 ISO-8859-1 中文文件名并按文件魔数校正 `.bin` 扩展名）。
   - **Tier 2**：Scrapling 隐匿浏览器渲染（`stealthy_fetch_bounded`，自动拦截阻塞页面渲染的第三方挂起域名，如 GSW/Silverchair 页面上的 `ajax.googleapis.com`）。
@@ -159,11 +159,12 @@ python scripts/browserskill_adapter.py borrow-fetch <tab_id> -o ./page.html
    ELSEVIER_API_KEY=您的_API_KEY
    IS_CAMPUS_NETWORK=false
    ELSEVIER_INSTTOKEN=
+   SPRINGER_API_KEY=您的_SPRINGER_TDM_API_KEY
    SCANSCI_PDF_PROXY=
    UNPAYWALL_EMAIL=
    CROSSREF_EMAIL=
    ```
-2. **用户配置目录 `~/.journal_supp_downloader_profile/config.json`**：支持 JSON 字段 `elsevier_api_key`、`is_campus_network`、`elsevier_insttoken`、`network_proxy`、`unpaywall_email`、`crossref_email`。
+2. **用户配置目录 `~/.journal_supp_downloader_profile/config.json`**（或复用 `~/.scansci-pdf/config.json`）：支持 JSON 字段 `elsevier_api_key`、`is_campus_network`、`elsevier_insttoken`、`springer_api_key`、`network_proxy`、`unpaywall_email`、`crossref_email`。
 3. **系统环境变量**：同名大写变量会优先生效。
 
 > 提示：本技能**无需配置代理环境变量**；仅在确需走特定代理出口时通过 `--proxy http://host:port` 按次显式传入。
@@ -189,6 +190,21 @@ python scripts/browserskill_adapter.py borrow-fetch <tab_id> -o ./page.html
   ```bash
   export ELSEVIER_API_KEY="您的_API_KEY"
   ```
+
+#### Springer Nature Full Text API (TDM) 认证（`10.1007/` 免浏览器加速）：
+针对 DOI 以 `10.1007/` 开头的 Springer 论文，配置 Springer TDM API Key 后两个入口（`scansci_supp_downloader.py` 与 `journal_downloader.py`）均会自动优先走 Full Text API（`https://api.springernature.com/xmldata/jats`）提取 JATS/BITS 全文中的 ESM 补充文件（`MOESM*`）与数据仓储链接，并直接从 `static-content.springer.com` 下载，无需启动浏览器：
+1. 访问 [Springer Nature Developer Portal](https://dev.springernature.com/)，使用学校邮箱注册/登录并关联 **ORCID**（订阅权限跟随机构）。
+2. 在 API Portal 创建 Full Text API / TDM 的 API Key（兼容普通 `key` 与高级 `key/metric` 格式）。
+3. 将密钥写入 `.env`（`SPRINGER_API_KEY=...`）、环境变量或 `~/.scansci-pdf/config.json`（`"springer_api_key": "..."`）。
+4. 运行权限自检（使用已知付费 `10.1007` 样本检测机构 TDM 权限）：
+   ```bash
+   python scripts/springer_tdm.py --check
+   # 或直接测试单篇 10.1007 论文的附件发现
+   python scripts/springer_tdm.py "10.1007/s00126-026-01457-0"
+   ```
+   - `entitled`：机构订阅 TDM 全文可用，付费与 OA `10.1007` 论文均可免浏览器加速。
+   - `not_entitled`：Key 有效但无机构订阅 TDM 权限（OA-only Key 仍会自动尝试 `openaccess/jats` 加速 OA `10.1007` 论文，付费论文自动回退到网页 / WebVPN / CARSI / `Tier 3-Auto`）。
+   - 如需临时禁用 API 通道，可传入 `--no-api`。
 
 ---
 
@@ -270,6 +286,7 @@ journal-supp-downloader/
 │   ├── supp_finder.py              # 统一补充附件与 9+ 出版商提取器、证据链与文件校验
 │   ├── repository_resolver.py      # Figshare / ScienceBase / DiVA / GSA 外部仓储穿透与会话复用
 │   ├── oa_resolver.py              # Unpaywall / OpenAlex / Crossref 开放获取与多出版商回退解析
+│   ├── springer_tdm.py             # Springer Nature Full Text API (TDM, 10.1007) 免浏览器解析与校验
 │   ├── markitdown_converter.py     # 可选 MarkItDown 转换（含 Excel 多行表头展平与 ZIP 内嵌表格）
 │   ├── journal_downloader.py       # 轻量版页面分析与下载器（Scrapling + Tier 3-Auto + Repo 穿透）
 │   ├── scansci_supp_downloader.py  # 高级集成版下载器（API/CDN/Cookie/OA/Tier 3-Auto 多级加速）

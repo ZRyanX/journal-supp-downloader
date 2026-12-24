@@ -34,7 +34,7 @@ Built with core components from [scansci-pdf](https://github.com/Rimagination/sc
 ## Key Features
 
 * **Multi-Tier Discovery & `Tier 3-Auto` Recovery**:
-  - **Tier A**: Elsevier API retrieval (fast; requires Elsevier API key + campus IP or InstToken).
+  - **Tier A**: Publisher Full-Text API fast lanes — **Elsevier API** (`10.1016/`, requires API key + campus IP / InstToken) and **Springer Nature Full Text API (TDM)** (`10.1007/`, inspired by `scansci-pdf`, fetching JATS/BITS XML from `api.springernature.com/xmldata/jats` and downloading `MOESM` supplements directly from `static-content.springer.com` **without launching a browser** in ~1–2s).
   - **Tier 0**: Elsevier CDN direct probing (zero-auth probing for `mmc*.xlsx/pdf/zip`).
   - **Tier 1**: Static page & `Requests` session extraction (with Cookies, direct-network retry, ISO-8859-1 CJK filename repair, and magic-byte `.bin` extension recovery).
   - **Tier 2**: Bounded Scrapling stealth rendering (`stealthy_fetch_bounded`) with automatic blocking of hanging third-party domains (such as `ajax.googleapis.com` on GeoScienceWorld / Silverchair pages).
@@ -156,11 +156,12 @@ The tool operates **direct-network by default** (no global proxy setup needed; e
    ELSEVIER_API_KEY=your_elsevier_api_key
    IS_CAMPUS_NETWORK=false
    ELSEVIER_INSTTOKEN=
+   SPRINGER_API_KEY=your_springer_tdm_api_key
    SCANSCI_PDF_PROXY=
    UNPAYWALL_EMAIL=
    CROSSREF_EMAIL=
    ```
-2. **User profile config `~/.journal_supp_downloader_profile/config.json`**: JSON keys `elsevier_api_key`, `is_campus_network`, `elsevier_insttoken`, `network_proxy`, `unpaywall_email`, `crossref_email`.
+2. **User profile config `~/.journal_supp_downloader_profile/config.json`** (or shared `~/.scansci-pdf/config.json`): JSON keys `elsevier_api_key`, `is_campus_network`, `elsevier_insttoken`, `springer_api_key`, `network_proxy`, `unpaywall_email`, `crossref_email`.
 3. **Environment variables**: uppercase environment variables take precedence.
 
 ---
@@ -174,6 +175,18 @@ For Elsevier / ScienceDirect journals, the API tier provides the fastest and mos
 4. Add it to `.env`, `config.json`, or your shell environment:
    * **PowerShell**: `$env:ELSEVIER_API_KEY="YOUR_API_KEY"`
    * **Linux / macOS**: `export ELSEVIER_API_KEY="YOUR_API_KEY"`
+
+#### Springer Nature Full Text API (TDM) Key (`10.1007/` Browser-Free Fast Lane)
+For Springer `10.1007/` DOIs, configuring a Springer TDM API key enables both `scansci_supp_downloader.py` and `journal_downloader.py` to query `https://api.springernature.com/xmldata/jats` directly, extract `<supplementary-material>` / `<media>` (`MOESM*`) and repository `<ext-link>` entries from JATS/BITS XML, and download directly from `static-content.springer.com` without launching a browser:
+1. Register at the [Springer Nature Developer Portal](https://dev.springernature.com/) using your institutional email and link your **ORCID** (subscription TDM entitlement follows your institution).
+2. Create an API key for the Full Text / TDM API (both plain `key` and premium `key/metric` formats are supported).
+3. Configure `SPRINGER_API_KEY` in `.env` / environment variables, or `"springer_api_key"` in `~/.scansci-pdf/config.json` / `~/.journal_supp_downloader_profile/config.json`.
+4. Verify key and entitlement:
+   ```bash
+   python scripts/springer_tdm.py --check
+   python scripts/springer_tdm.py "10.1007/s00126-026-01457-0"
+   ```
+   OA-only keys automatically fall back to `openaccess/jats` for OA `10.1007` papers and hand off paywalled papers to standard page / WebVPN / CARSI / `Tier 3-Auto` recovery. Pass `--no-api` to bypass API lanes.
 
 ---
 
@@ -225,6 +238,7 @@ journal-supp-downloader/
 │   ├── supp_finder.py              # Unified attachment & 9+ publisher extractors + validation
 │   ├── repository_resolver.py      # Figshare / ScienceBase / DiVA / GSA repo expansion & RepoBrowserSession
 │   ├── oa_resolver.py              # Unpaywall / OpenAlex / Crossref OA & [chooser-alt] host fallback
+│   ├── springer_tdm.py             # Springer Nature Full Text API (TDM, 10.1007) browser-free parser & probe
 │   ├── markitdown_converter.py     # Optional Markdown converter (multi-row Excel headers + ZIP tables)
 │   ├── journal_downloader.py       # Lightweight downloader (Scrapling + Tier 3-Auto + Repo resolution)
 │   ├── scansci_supp_downloader.py  # Full multi-tier downloader (API/CDN/Cookies/OA/Tier 3-Auto)

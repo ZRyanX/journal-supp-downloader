@@ -1,9 +1,25 @@
 #!/usr/bin/env python3
-"""Explore Elsevier API 'objects' field for supplement download URLs."""
+"""Explore Elsevier API 'objects' field or verify Springer Nature TDM API connectivity.
+
+Usage:
+  python scripts/test_api.py                          # Elsevier API check (requires ELSEVIER_API_KEY)
+  python scripts/test_api.py --springer [10.1007/...] # Springer TDM API check (requires SPRINGER_API_KEY)
+"""
 import os
 import sys
 import requests
 import json
+
+if "--springer" in sys.argv[1:]:
+    _scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if _scripts_dir not in sys.path:
+        sys.path.insert(0, _scripts_dir)
+    from springer_tdm import _main as _springer_main
+
+    _rest = [a for a in sys.argv[1:] if a != "--springer"]
+    if not _rest:
+        _rest = ["--check"]
+    sys.exit(_springer_main(_rest))
 
 api_key = os.environ.get("ELSEVIER_API_KEY", "").strip()
 if not api_key:
