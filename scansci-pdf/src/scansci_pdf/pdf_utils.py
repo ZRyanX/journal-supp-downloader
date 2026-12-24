@@ -78,7 +78,10 @@ def is_suspicious_pdf(path: Path) -> bool:
         if size < 50_000:
             return True
         try:
-            import fitz  # type: ignore[import-not-found]
+            try:
+                import pymupdf as fitz
+            except ImportError:
+                import fitz  # type: ignore[import-not-found]
         except Exception:
             # No pymupdf: fall back to the cheap regex heuristic
             with path.open("rb") as fh:

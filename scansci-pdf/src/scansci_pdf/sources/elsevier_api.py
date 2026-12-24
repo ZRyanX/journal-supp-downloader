@@ -564,7 +564,10 @@ def _extract_pdf_attachment_eids(xml_text: str) -> list[str]:
 
 def _pdf_page_count(content: bytes) -> int | None:
     try:
-        import fitz  # type: ignore[import-not-found]
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz  # type: ignore[import-not-found]
     except Exception:
         return None
 
