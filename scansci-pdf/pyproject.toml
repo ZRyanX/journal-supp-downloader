@@ -14,7 +14,7 @@ dependencies = [
     "mcp[cli]>=1.12,<3.0",
     "typer>=0.15",
     "uvicorn>=0.34",
-    "pymupdf>=1.24",
+    "pymupdf>=1.24.3",
     "openpyxl>=3.1",
     # Capped below 2.0: upstream ships pymupdf4llm 2.0 as an *empty* shim for
     # pymupdf 2.x ("this is an empty package"), so an unbounded floor resolves
