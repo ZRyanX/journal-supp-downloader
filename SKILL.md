@@ -28,8 +28,8 @@ scrapling install
 
 ## 选择入口
 
-- **单篇常规下载**：`scripts/journal_downloader.py`，已支持 `10.1007` Springer TDM Full Text API 极速通道（无需浏览器，配置 `SPRINGER_API_KEY` / `springer_api_key` 自动启用）与 Requests + Scrapling StealthyFetcher 抓取文章并识别附件。
-- **高校、校园网或 Elsevier/Springer 多级下载**：`scripts/scansci_supp_downloader.py`，增加 **Tier A**（Elsevier API/CDN + **Springer Nature Full Text API (TDM)** `10.1007` 无浏览器直连 JATS XML 与 `static-content.springer.com` ESM 直链下载）、`scansci-pdf`（v1.21.0）已保存凭据、WebVPN（146 所高校 + 会话过期预检）、EasyConnect/aTrust SOCKS5 校园连接器、EZProxy、CARSI（12 家出版商含知网/万方/维普/SAGE/ASCE）与隧道熔断支持。
+- **单篇常规下载**：`scripts/journal_downloader.py`，已支持 Springer Nature TDM Full Text API 极速通道（`10.1007` 等前缀，含 BMC `10.1186` 与 Nature `10.1038`）（无需浏览器，配置 `SPRINGER_API_KEY` / `springer_api_key` 自动启用）与 Requests + Scrapling StealthyFetcher 抓取文章并识别附件。
+- **高校、校园网或 Elsevier/Springer 多级下载**：`scripts/scansci_supp_downloader.py`，增加 **Tier A**（Elsevier API/CDN + **Springer Nature Full Text API (TDM)**（`10.1007` 等 Springer Nature 前缀，含 BMC/Nature）无浏览器直连 JATS XML 与 `static-content.springer.com` ESM 直链下载）、`scansci-pdf`（v1.21.0）已保存凭据、WebVPN（146 所高校 + 会话过期预检）、EasyConnect/aTrust SOCKS5 校园连接器、EZProxy、CARSI（12 家出版商含知网/万方/维普/SAGE/ASCE）与隧道熔断支持。
 - **需要网站现有登录态或应对高强度反爬**：两个入口在受阻/候选不完整时会自动探测已就绪的 BrowserSkill 或本地 Chrome CDP，最终回退至独立有头 Chrome；也可显式传入 `--bsk` / `--bsk-auto` / `--cdp`，或传 `--install-bsk` 在执行下载前先检查安装 `bsk`。阅读 [BrowserSkill 接入说明](references/browserskill.md) 了解配置、会话边界与故障诊断。
 
 ## 执行流程
@@ -48,7 +48,7 @@ python scripts/journal_downloader.py "<doi_or_url>" --list-only
 # 单篇下载
 python scripts/journal_downloader.py "<doi_or_url>" -o ./journal_downloads
 
-# 校园网/机构环境，优先 API 和 CDN（含 Elsevier API 与 Springer 10.1007 TDM API）
+# 校园网/机构环境，优先 API 和 CDN（含 Elsevier API 与 Springer Nature TDM API）
 python scripts/scansci_supp_downloader.py "<doi_or_url>" -o ./journal_downloads
 
 # 校验 Springer TDM API Key 与机构权限（或直接测试单篇 10.1007 论文）
@@ -107,7 +107,7 @@ python scripts/journal_downloader.py "<doi_or_url>" --bsk-browser "<browser-id>"
 - **BrowserSkill**：浏览器扩展与 `bsk` 通信，使用已登录的浏览器，无需导出 Cookie。连接故障先查看 `python scripts/browserskill_adapter.py status --json` 和 `bsk doctor`。
 - **独立登录向导**：`python scripts/login_publishers.py` 保存会话到 `~/.journal_supp_downloader_profile/cookies.json`；两个下载器均可读取。
 - **网络与本地 API 配置**：默认直连校园网/机构 IP，无需设置代理环境（未显式传入 `--proxy` / `SCANSCI_PDF_PROXY` / `network_proxy` 时自动忽略 `HTTP(S)_PROXY` / `ALL_PROXY` 等环境代理变量）；支持通过环境变量、仓库根目录 `.env`（模板见 `.env.example`，不提交仓库）、`~/.journal_supp_downloader_profile/config.json` 或 `~/.scansci-pdf/config.json` 配置 `ELSEVIER_API_KEY`、`IS_CAMPUS_NETWORK`、`ELSEVIER_INSTTOKEN`、`SPRINGER_API_KEY`（`springer_api_key`）、`SCANSCI_PDF_PROXY`、`UNPAYWALL_EMAIL`、`CROSSREF_EMAIL`。
-- **Springer TDM Full Text API 通道（`10.1007/`）**：参考 `scansci-pdf` 的 `springer_tdm` 实现。配置 `SPRINGER_API_KEY`（或 `scansci-pdf` 的 `springer_api_key`，免费申请于 `https://dev.springernature.com/`，需通过学校邮箱/ORCID 关联机构订阅 TDM 权限；兼容 `key` 与 `key/metric` 格式）后，两个入口遇到 `10.1007/` Springer 论文均优先请求 `https://api.springernature.com/xmldata/jats`（OA-only Key 在 403/空结果时自动尝试 `openaccess/jats`），1–2 秒获取 JATS/BITS 全文 XML，直接提取标题、`<supplementary-material>` / `<media>`（`MOESM` → `https://static-content.springer.com/esm/{art|chp}%3A.../MediaObjects/...`）与数据仓储 `<ext-link>` 并直连 CDN 下载，完整命中或确认无补充材料时**跳过浏览器启动**；若仅部分命中、CDN 下载失败或无 TDM 权限则保留已得结果并自动无缝回退到网页抓取 / OA 镜像 / WebVPN / CARSI / `Tier 3-Auto`。可用 `python scripts/springer_tdm.py --check` 验证权限，或传 `--no-api` 跳过。
+- **Springer TDM Full Text API 通道（Springer Nature 前缀，含 BMC `10.1186/` 与 Nature `10.1038/`）**：参考 `scansci-pdf` 的 `springer_tdm` 实现。配置 `SPRINGER_API_KEY`（或 `scansci-pdf` 的 `springer_api_key`，免费申请于 `https://dev.springernature.com/`，需通过学校邮箱/ORCID 关联机构订阅 TDM 权限；兼容 `key` 与 `key/metric` 格式）后，两个入口遇到 Springer Nature 前缀论文均优先请求 `https://api.springernature.com/xmldata/jats`（OA-only Key 在 403/空结果时自动尝试 `openaccess/jats`），1–2 秒获取 JATS/BITS 全文 XML，直接提取标题、`<supplementary-material>` / `<media>`（`MOESM` → `https://static-content.springer.com/esm/{art|chp}%3A.../MediaObjects/...`）与数据仓储 `<ext-link>` 并直连 CDN 下载，完整命中或确认无补充材料时**跳过浏览器启动**；若仅部分命中、CDN 下载失败或无 TDM 权限则保留已得结果并自动无缝回退到网页抓取 / OA 镜像 / WebVPN / CARSI / `Tier 3-Auto`。可用 `python scripts/springer_tdm.py --check` 验证权限，或传 `--no-api` 跳过。
 - **scansci-pdf 凭据**：仅高级版读取其机构、WebVPN / EasyConnect / aTrust / EZProxy / CARSI 与 `institutional_allow_self_signed` 配置（普通 HTTPS 请求默认保持严格 TLS 校验）；轻量版不读取这些配置。
 - **多出版商回退与仓储穿透**：当主出版商（如 Lyell Collection `10.1144/` 无 IP 订阅）受限或无候选时，两个入口均支持通过 Crossref `[chooser-alt]` 切换同 DOI 的替代出版商宿主（如 GeoScienceWorld）；同时识别 Figshare（REST API + `__APOLLO_STATE__`）、ScienceBase（JSON + 裸 DOI 修正）、GSA（`10.1130/` → Crossref/Figshare）、DiVA（`diva-portal.org` / `diva2:` / `urn:nbn:se:` OAI-PMH 与镜像回退），并通过 `RepoBrowserSession` 复用浏览器上下文。
 - **GeoScienceWorld / Silverchair 超时防护**：自动拦截阻塞渲染或下载的第三方挂起域名（如 `ajax.googleapis.com`），并优先使用 Playwright `context.request` 在同源浏览器上下文下载。
@@ -118,7 +118,7 @@ python scripts/journal_downloader.py "<doi_or_url>" --bsk-browser "<browser-id>"
 
 核心模块划分：
 - `scripts/scansci_supp_downloader.py` / `scripts/journal_downloader.py`：高级版与轻量版 CLI 入口、多级调度与 Tier 3-Auto 级联编排。
-- `scripts/springer_tdm.py`：Springer Nature Full Text API（TDM，`10.1007/`）JATS/BITS XML 解析、ESM CDN 直链构建与权限探测工具。
+- `scripts/springer_tdm.py`：Springer Nature Full Text API（TDM，Springer Nature 前缀含 BMC/Nature）JATS/BITS XML 解析、ESM CDN 直链构建与权限探测工具。
 - `scripts/supp_finder.py`：9+ 出版商专用补充材料提取器（Silverchair、Atypon、RSC、Cambridge、Frontiers、Copernicus、PeerJ、MDPI、OJS/J-STAGE/中文期刊、Nuxt/JSON、SciEngine 等）、SPA 空壳检测与完整性质检。
 - `scripts/repository_resolver.py` & `scripts/oa_resolver.py`：Figshare/ScienceBase/GSA/DiVA 外部仓储穿透（含 `RepoBrowserSession`）、Crossref `[chooser-alt]` 与 Unpaywall/OpenAlex 公开源解析。
 - `scripts/browserskill_adapter.py` & `scripts/playwright_utils.py`：BrowserSkill CLI 边界、CDP 自动探测、Playwright 直连上下文管理与第三方挂起域名拦截。
