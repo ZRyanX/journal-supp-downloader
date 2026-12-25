@@ -1,4 +1,4 @@
-"""Tests for Springer Nature Full Text API (TDM) fast channel for 10.1007 papers.
+"""Tests for Springer Nature Full Text API (TDM) fast channel (10.1007/BMC/Nature prefixes).
 
 Covers:
   - DOI extraction & normalization (10.1007 articles, chapters, suffixes, unicode dashes)
@@ -172,7 +172,7 @@ ZERO_SUPP_WITH_MENTION_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 class TestSpringerDoiAndCdn(unittest.TestCase):
-    def test_extract_springer_1007_doi_variants(self):
+    def test_extract_springer_nature_doi_variants(self):
         cases = [
             ("10.1007/s00126-026-01457-0", "10.1007/s00126-026-01457-0"),
             ("doi:10.1007/s00126-026-01457-0", "10.1007/s00126-026-01457-0"),
@@ -182,19 +182,28 @@ class TestSpringerDoiAndCdn(unittest.TestCase):
             ("https://link.springer.com/content/pdf/10.1007/s00126-026-01457-0.pdf", "10.1007/s00126-026-01457-0"),
             ("https://link.springer.com/article/10.1007/s00126-026-01457-0/tables/1", "10.1007/s00126-026-01457-0"),
             ("10.1007/s00126\u2013026\u201401457\u22120", "10.1007/s00126-026-01457-0"),
+            # BMC (10.1186) and Nature (10.1038) prefixes aligned with zte:
+            # OA content reachable via TDM API + CDN without a browser.
+            ("10.1186/s12864-024-12345-6", "10.1186/s12864-024-12345-6"),
+            ("https://bmcbioinformatics.biomedcentral.com/articles/10.1186/s12864-024-12345-6", "10.1186/s12864-024-12345-6"),
+            ("10.1038/s41586-024-08328-6", "10.1038/s41586-024-08328-6"),
+            ("10.3758/s13423-024-00001-1", "10.3758/s13423-024-00001-1"),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
+                self.assertEqual(stdm.extract_springer_nature_doi(raw), expected)
+                # Backwards-compatible alias resolves identically.
                 self.assertEqual(stdm.extract_springer_1007_doi(raw), expected)
 
-        for non_1007 in (
+        for non_springer in (
             "",
             "10.1016/j.oregeorev.2026.107349",
-            "10.1038/s41586-024-08328-6",
+            # Slug URL carries no DOI to query the API with.
             "https://www.nature.com/articles/s41586-024-08328-6",
             "10.1007/",
+            "10.1186/",
         ):
-            self.assertIsNone(stdm.extract_springer_1007_doi(non_1007))
+            self.assertIsNone(stdm.extract_springer_nature_doi(non_springer))
 
     def test_build_springer_esm_cdn_url(self):
         primary, alt = stdm.build_springer_esm_cdn_url(
@@ -265,6 +274,53 @@ class TestSpringerJatsFetchAndParse(unittest.TestCase):
         self.assertEqual(len(res.candidates), 1)
         self.assertIn("/esm/chp%3A10.1007%2F978-3-031-12345-6_4/MediaObjects/978-3-031-12345-6_4_MOESM1_ESM.xlsx", res.candidates[0].url)
         self.assertIn("/esm/art%3A", res.candidates[0].extra_info.get("alt_cdn_url", ""))
+
+    def test_parse_bmc_article_xml_and_discover_gate(self):
+        # BMC (10.1186) is all-OA: TDM JATS + MOESM CDN must work without
+        # the browser route that hits Cloudflare Turnstile interstitials.
+        bmc_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <response><records>
+          <article xmlns:xlink="http://www.w3.org/1999/xlink">
+            <front><article-meta>
+              <article-id pub-id-type="doi">10.1186/s12864-024-12345-6</article-id>
+              <title-group><article-title>BMC Genomics Supplementary Study</article-title></title-group>
+            </article-meta></front>
+            <body>
+              <p>Counts are given in
+                <xref ref-type="supplementary-material" rid="MOESM1">Additional file 1: Table S1</xref>.
+              </p>
+            </body>
+            <back>
+              <supplementary-material id="MOESM1">
+                <label>Additional file 1</label>
+                <media xlink:href="12864_2024_12345_MOESM1_ESM.xlsx" mimetype="application"
+                       mime-subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+                  <caption><p>Table S1. Gene counts (XLSX 42 KB)</p></caption>
+                </media>
+              </supplementary-material>
+            </back>
+          </article>
+        </records></response>"""
+        res = stdm.parse_springer_jats_xml(bmc_xml, "10.1186/s12864-024-12345-6")
+        self.assertTrue(res.ok)
+        self.assertFalse(res.is_chapter)
+        self.assertEqual(
+            [c.url for c in res.candidates],
+            ["https://static-content.springer.com/esm/art%3A10.1186%2Fs12864-024-12345-6/MediaObjects/12864_2024_12345_MOESM1_ESM.xlsx"],
+        )
+        self.assertIn("/esm/chp%3A", res.candidates[0].extra_info.get("alt_cdn_url", ""))
+
+        # Discover gate: BMC DOI reaches the fetch layer (mocked), a
+        # non-Springer DOI is rejected before any fetch.
+        with patch.object(stdm, "fetch_springer_tdm_xml", return_value=(bmc_xml, "ok", "xmldata/jats")) as mock_fetch:
+            got = stdm.discover_springer_tdm("10.1186/s12864-024-12345-6", "dummy-key")
+            self.assertTrue(got.ok)
+            self.assertEqual(len(got.candidates), 1)
+            mock_fetch.assert_called_once()
+        with patch.object(stdm, "fetch_springer_tdm_xml") as mock_fetch:
+            got = stdm.discover_springer_tdm("10.1016/j.oregeorev.2026.107349", "dummy-key")
+            self.assertEqual(got.status, "not_springer")
+            mock_fetch.assert_not_called()
 
     def test_parse_external_repo_and_standalone_media_and_unresolved_tag(self):
         xml = """<?xml version="1.0" encoding="UTF-8"?>

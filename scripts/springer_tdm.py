@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Springer Nature Full Text API (TDM) Fast Channel for 10.1007 Papers
+Springer Nature Full Text API (TDM) Fast Channel for Springer Nature Papers
+(10.1007, BMC 10.1186, Nature 10.1038, and sibling prefixes)
 ===================================================================
 Reference implementation inspired by Rimagination/scansci-pdf's Springer TDM lane
 (`scansci_pdf/sources/springer_tdm.py`), adapted for supplementary material
@@ -75,6 +76,27 @@ SPRINGER_OA_JATS_URL = "https://api.springernature.com/openaccess/jats"
 # Known paywalled article (Math. Ann., same probe DOI as scansci-pdf) used to
 # verify whether an API key carries institutional TDM full-text entitlement.
 SPRINGER_ENTITLEMENT_PROBE_DOI = "10.1007/s00208-025-03286-4"
+
+# DOI prefixes served by the Springer Nature TDM / Open Access Full Text
+# APIs. Aligned with zotero-table-extractor's _SPRINGER_NATURE_DOI_PREFIXES:
+# BMC (10.1186, all OA) and Nature (10.1038) supplementary material is
+# reachable via API + CDN without a browser, instead of the publisher page
+# route that hits Cloudflare Turnstile interstitials.
+SPRINGER_NATURE_DOI_PREFIXES = (
+    "10.1007/",
+    "10.1186/",
+    "10.1038/",
+    "10.1023/",
+    "10.1057/",
+    "10.1140/",
+    "10.1365/",
+    "10.1065/",
+    "10.1557/",
+    "10.1134/",
+    "10.1245/",
+    "10.2165/",
+    "10.3758/",
+)
 
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -231,8 +253,14 @@ def _infer_ext_from_mime(mimetype: str = "", mime_subtype: str = "") -> str:
     return ""
 
 
-def extract_springer_1007_doi(doi_or_url: str) -> Optional[str]:
-    """Extract and normalize a Springer 10.1007/... DOI from raw DOI or URL, else None."""
+def extract_springer_nature_doi(doi_or_url: str) -> Optional[str]:
+    """Extract and normalize a Springer Nature DOI from raw DOI or URL, else None.
+
+    Accepts every prefix in SPRINGER_NATURE_DOI_PREFIXES (10.1007 articles
+    and chapters, BMC 10.1186, Nature 10.1038, ...). A publisher URL only
+    qualifies when it embeds the DOI (e.g. link.springer.com/article/10.1007/...);
+    a bare nature.com/articles/<slug> URL carries no DOI to query the API with.
+    """
     if not doi_or_url:
         return None
     text = str(doi_or_url).strip()
@@ -247,17 +275,24 @@ def extract_springer_1007_doi(doi_or_url: str) -> Optional[str]:
         return None
     doi = _UNICODE_DASH_RE.sub("-", doi).strip().rstrip(".,;)>]/\"'")
     doi = _SPRINGER_DOI_TRAILING_SUFFIX_RE.sub("", doi).rstrip("/")
-    if not doi.lower().startswith("10.1007/"):
-        return None
-    suffix = doi[len("10.1007/"):].strip("/")
-    if not suffix:
-        return None
-    return f"10.1007/{suffix}"
+    lower = doi.lower()
+    for prefix in SPRINGER_NATURE_DOI_PREFIXES:
+        if lower.startswith(prefix):
+            suffix = doi[len(prefix):].strip("/")
+            if not suffix:
+                return None
+            return f"{prefix}{suffix}"
+    return None
 
 
-def is_springer_1007_target(doi_or_url: str) -> bool:
-    """Return True when *doi_or_url* identifies a 10.1007 Springer work."""
-    return extract_springer_1007_doi(doi_or_url) is not None
+def is_springer_nature_target(doi_or_url: str) -> bool:
+    """Return True when *doi_or_url* identifies a Springer Nature work."""
+    return extract_springer_nature_doi(doi_or_url) is not None
+
+
+# Backwards-compatible aliases (pre-prefix-alignment names).
+extract_springer_1007_doi = extract_springer_nature_doi
+is_springer_1007_target = is_springer_nature_target
 
 
 def build_springer_esm_cdn_url(
@@ -386,7 +421,7 @@ def fetch_springer_tdm_xml(
     session: Optional[requests.Session] = None,
     allow_oa_fallback: bool = True,
 ) -> Tuple[Optional[str], str, str]:
-    """Fetch JATS/BITS full-text XML for a 10.1007 DOI from Springer Nature TDM API.
+    """Fetch JATS/BITS full-text XML for a Springer Nature DOI from the TDM API.
 
     Returns (xml_text | None, status, endpoint_name).
     status is one of:
@@ -397,7 +432,7 @@ def fetch_springer_tdm_xml(
     if not clean_key:
         return None, "no_key", ""
 
-    clean_doi = extract_springer_1007_doi(doi)
+    clean_doi = extract_springer_nature_doi(doi)
     if not clean_doi:
         return None, "not_springer", ""
 
@@ -417,7 +452,7 @@ def fetch_springer_tdm_xml(
             return xml, "ok", "xmldata/jats"
 
         # OA-only Basic keys may return 403 or empty <records/> on /xmldata/jats
-        # while still serving OA 10.1007 articles via /openaccess/jats.
+        # while still serving OA articles (incl. all BMC) via /openaccess/jats.
         if allow_oa_fallback and status == "not_entitled":
             oa_xml, oa_status = _query_springer_jats_endpoint(
                 SPRINGER_OA_JATS_URL, clean_doi, clean_key, http, timeout=timeout
@@ -607,7 +642,7 @@ def parse_springer_jats_xml(
     source_url: str = "",
 ) -> SpringerTDMResult:
     """Parse Springer Nature JATS / BITS XML into supplementary candidates and evidence."""
-    clean_doi = extract_springer_1007_doi(doi) or (extract_doi(doi) or doi or "").strip()
+    clean_doi = extract_springer_nature_doi(doi) or (extract_doi(doi) or doi or "").strip()
     root = _parse_xml_root(xml_text)
 
     if root is None:
@@ -971,7 +1006,7 @@ def discover_springer_tdm(
 ) -> SpringerTDMResult:
     """High-level entry point: fetch Springer TDM JATS XML and extract supplement candidates."""
     t0 = time.monotonic()
-    clean_doi = extract_springer_1007_doi(doi_or_url)
+    clean_doi = extract_springer_nature_doi(doi_or_url)
     if not clean_doi:
         return SpringerTDMResult(
             status="not_springer",
@@ -1055,7 +1090,7 @@ def validate_springer_tdm_key(
             "detail": (
                 "Key accepted, but no full text returned for the paywalled probe article — "
                 "account needs an institutional Springer subscription with TDM rights "
-                "(affiliated via institutional email / ORCID); OA-only keys still work for OA 10.1007 papers."
+                "(affiliated via institutional email / ORCID); OA-only keys still work for OA papers (incl. all BMC)."
             ),
         }
     if status == "rate_limited":
@@ -1094,9 +1129,9 @@ def format_springer_tdm_status_message(result_or_status: Any) -> str:
 
 def _main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Springer Nature Full Text API (TDM) key check and 10.1007 supplement discovery"
+        description="Springer Nature Full Text API (TDM) key check and Springer Nature supplement discovery"
     )
-    parser.add_argument("target", nargs="?", help="Optional 10.1007 DOI or SpringerLink URL to inspect")
+    parser.add_argument("target", nargs="?", help="Optional Springer Nature DOI (10.1007/10.1186/10.1038/...) or SpringerLink URL to inspect")
     parser.add_argument(
         "--check", action="store_true",
         help="Probe SPRINGER_API_KEY institutional TDM entitlement against a known paywalled 10.1007 DOI",
