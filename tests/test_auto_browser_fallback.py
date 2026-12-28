@@ -461,6 +461,11 @@ def test_scansci_alternate_chooser_fallback_when_primary_has_zero_cands(monkeypa
         lambda **kw: [gsw_url] if lyell_url in kw.get("exclude_urls", []) else [],
     )
     monkeypatch.setattr(ssd, "check_browserskill_status", lambda **k: {"available": False, "ready": False})
+    # The figshare tiers hit the real API by DOI; unmocked, CI's network
+    # finds real candidates for this DOI, the primary host no longer has
+    # zero candidates, and the alternate-host fallback never runs.
+    monkeypatch.setattr(ssd, "discover_figshare_by_doi", lambda *a, **k: ([], ""))
+    monkeypatch.setattr(ssd, "discover_gsa_figshare_candidates", lambda *a, **k: ([], ""))
     monkeypatch.setattr(ssd, "discover_active_cdp_port", lambda **k: None)
     monkeypatch.setattr(ssd, "has_gui_display", lambda: False)
 
