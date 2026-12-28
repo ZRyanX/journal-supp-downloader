@@ -1,0 +1,33 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install dependencies
+        # requirements-conversion.txt includes requirements.txt (-r) and
+        # markitdown/openpyxl, which part of the test suite imports directly.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-conversion.txt
+      - name: Collect tests (catches import/annotation breakage)
+        run: python -m pytest --collect-only -q
+      - name: Run tests
+        run: python -m pytest -q
