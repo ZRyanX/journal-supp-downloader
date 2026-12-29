@@ -1,6 +1,7 @@
 # Journal Supplementary Data Downloader (文献附表与附件自动下载工具)
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Tests](https://github.com/ZRyanX/journal-supp-downloader/actions/workflows/ci.yml/badge.svg)](https://github.com/ZRyanX/journal-supp-downloader/actions/workflows/ci.yml)
 
 > 🌐 语言版本 / Language: [English](README.md) | **简体中文**
 

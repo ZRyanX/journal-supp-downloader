@@ -1,6 +1,7 @@
 # Journal Supplementary Data Downloader
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Tests](https://github.com/ZRyanX/journal-supp-downloader/actions/workflows/ci.yml/badge.svg)](https://github.com/ZRyanX/journal-supp-downloader/actions/workflows/ci.yml)
 
 > 🌐 Language: **English** | [简体中文 (Chinese Documentation)](README.zh-CN.md)
 
