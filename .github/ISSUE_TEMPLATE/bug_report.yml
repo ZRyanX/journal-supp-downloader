@@ -1,0 +1,68 @@
+name: Bug / 附表漏检报告
+description: 报告下载失败、附表漏检或完整性判定问题（Report a download failure or missed supplement）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请勿粘贴 API Key、Cookie、Token 或机构账号信息；日志里如有请先删掉。
+        Please do not paste API keys, cookies, tokens, or institutional credentials.
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Version
+      description: Release 版本号或 commit；不确定时写下载日期
+      placeholder: "v1.15.1"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 系统与 Python / OS and Python
+      placeholder: "macOS 15 / Python 3.12"
+    validations:
+      required: true
+  - type: textarea
+    id: input_dois
+    attributes:
+      label: DOI 或输入 / DOI(s) or input
+      description: 能复现问题的 DOI，一行一个；这是定位漏检最关键的信息
+      placeholder: "10.xxxx/xxxx"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果 / Expected
+      description: 期望下载到的附表/文件（如 Table S1–S3），以及依据（出版社页面、PMC 等）
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果 / Actual
+      description: 实际下载到什么、状态行或 Missing/FAIL 提示原文
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: 运行方式 / How you ran it
+      description: 命令行参数，或所用的 AI Agent 名称；网络环境（机构网/代理/直连）也请注明
+      placeholder: "python scripts/... 10.xxxx/xxxx"
+  - type: textarea
+    id: log
+    attributes:
+      label: 日志 / Log
+      description: 相关日志片段（先删掉 Key/Cookie/Token）
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认 / Before submitting
+      options:
+        - label: 日志中不含 API Key、Cookie、Token 或账号密码
+          required: true
+        - label: 已确认期望的附表在出版社/仓储页面上确实存在（或已注明不确定）
+          required: false
